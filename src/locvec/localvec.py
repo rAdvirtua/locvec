@@ -74,9 +74,12 @@ class LocalVec:
         if center_idx < 0:
             return center_idx, "Search Core Error"
 
-        
+        half_window = top_k // 2
+        start_idx = center_idx - half_window
+        end_idx = center_idx + (top_k - half_window)
+
         context_chunks = []
-        for i in range(center_idx - 1, center_idx + top_k - 1):
+        for i in range(start_idx, end_idx):
             chunk = self.db.get(str(i))
             if chunk:
                 context_chunks.append(f"[Source Chunk {i}]: {chunk}")
