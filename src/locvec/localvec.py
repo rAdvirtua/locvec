@@ -52,6 +52,7 @@ class LocalVec:
             self.lib.init_engine(self.dims, self.c_prefix)
 
     def build_full_index(self, texts, max_iter=100):
+        if not texts: return False
         n = len(texts)
         k = max(1, int(np.sqrt(n)))
         
@@ -66,19 +67,18 @@ class LocalVec:
         if self.lib.train_index(k, self.dims, self.c_prefix, max_iter) != 0: return False
         if self.lib.build_index(k, self.dims, self.c_prefix) != 0: return False
         
-        self.lib.cleanup_engine()
         self.lib.init_engine(self.dims, self.c_prefix)
         return True
 
     def search(self, query_text, top_k=3):
+        if not query_text or not query_text.strip(): return -1, "Empty Query"
         query_vector = self.encoder.encode(query_text).astype(np.float32)
         center_idx = self.lib.vector_search(query_vector, self.dims, self.c_prefix)
         
-        if center_idx < 0:
-            return center_idx, "Search Core Error"
+        if center_idx < 0: return center_idx, "Search Core Error"
 
         half_window = top_k // 2
-        start_idx = center_idx - half_window
+        start_idx = max(0, center_idx - half_window)
         end_idx = center_idx + (top_k - half_window) - 1
 
         self.cursor.execute(
@@ -87,17 +87,15 @@ class LocalVec:
         )
         rows = self.cursor.fetchall()
 
-        context_chunks = []
-        for row in rows:
-            context_chunks.append(f"[Source Chunk {row[0]}]: {row[1]}")
+        if not rows: return center_idx, "Text not found in SQLite"
 
-        merged_context = "\n\n".join(context_chunks)
-        return center_idx, merged_context
+        context_chunks = [f"[Source Chunk {r[0]}]: {r[1]}" for r in rows]
+        return center_idx, "\n\n".join(context_chunks)
 
     def query_llm_stream(self, model, query, context, api_url="http://localhost:11434/api/generate", **kwargs):
         prompt = (
             f"### SYSTEM INSTRUCTIONS\n"
-            f"You are a specialized technical assistant. Use the provided context"
+            f"You are a specialized technical assistant. Use the provided context "
             f"to answer the query accurately.\n"
             f"If the context is insufficient, state that clearly. Do not hallucinate details.\n\n"
             f"### CONTEXT\n{context}\n\n"
@@ -108,17 +106,9 @@ class LocalVec:
         options = {"temperature": 0.1, "num_predict": 512}
         options.update(kwargs)
 
-        payload = {
-            "model": model,
-            "prompt": prompt,
-            "stream": True,
-            "options": options
-        }
-        
+        payload = {"model": model, "prompt": prompt, "stream": True, "options": options}
         req = urllib.request.Request(
-            api_url,
-            data=json.dumps(payload).encode('utf-8'),
-            headers={'Content-Type': 'application/json'}
+            api_url, data=json.dumps(payload).encode('utf-8'), headers={'Content-Type': 'application/json'}
         )
         
         try:
@@ -137,10 +127,9 @@ class LocalVec:
         gc.collect()
 
     def __del__(self):
-        if hasattr(self, 'conn'):
-            self.conn.close()
         try:
-            if hasattr(self, 'lib'):
-                self.lib.cleanup_engine()
+            if hasattr(self, 'cursor'): self.cursor.close()
+            if hasattr(self, 'conn'): self.conn.close()
+            if hasattr(self, 'lib'): self.lib.cleanup_engine()
         except:
             pass
