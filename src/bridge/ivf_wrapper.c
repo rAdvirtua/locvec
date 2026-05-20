@@ -9,6 +9,7 @@ typedef struct {
 
 float* global_centroids = NULL;
 ClusterOffset* global_offsets = NULL;
+int* global_id_map = NULL;
 int global_k = 0;
 int total_vectors_indexed = 0;
 
@@ -50,12 +51,25 @@ int init_engine(int dims, const char* db_prefix) {
     for(int i = 0; i < global_k; i++) {
         total_vectors_indexed += global_offsets[i].count;
     }
+
+    global_id_map = (int*)malloc(total_vectors_indexed * sizeof(int));
+    sprintf(filename, "%s_ivf_id_map.bin", db_prefix);
+    FILE* fid = fopen(filename, "rb");
+    if (fid) {
+        fread(global_id_map, sizeof(int), total_vectors_indexed, fid);
+        fclose(fid);
+    } else {
+        free(global_id_map);
+        global_id_map = NULL;
+    }
+
     return 0;
 }
 
 void cleanup_engine() {
     if (global_centroids) { free(global_centroids); global_centroids = NULL; }
     if (global_offsets) { free(global_offsets); global_offsets = NULL; }
+    if (global_id_map) { free(global_id_map); global_id_map = NULL; }
 }
 
 int train_index(int k, int dims, const char* db_prefix, int max_iter) {
@@ -103,11 +117,15 @@ int vector_search(float* query, int dims, const char* db_prefix) {
 
     int result_idx = run_cluster_search(cluster_data, query, target_count, dims);
     free(cluster_data);
-    if (result_idx < 0) {
-    return -1; 
-    }
 
-    return target_offset + result_idx;
+    if (result_idx < 0) return -1;
+    
+    int ivf_idx = target_offset + result_idx;
+    
+    if (global_id_map) {
+        return global_id_map[ivf_idx];
+    }
+    return ivf_idx;
 }
 
 #ifdef __cplusplus

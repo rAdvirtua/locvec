@@ -25,8 +25,9 @@ int build_ivf_structure(int k_clusters, int dims, const char* db_prefix) {
     float* organized_data = (float*)malloc((size_t)n_vectors * dims * sizeof(float));
     int* write_pointers = (int*)malloc((size_t)k_clusters * sizeof(int));
     ClusterOffset* offsets = (ClusterOffset*)calloc(k_clusters, sizeof(ClusterOffset));
+    int* original_ids = (int*)malloc((size_t)n_vectors * sizeof(int));
 
-    if (!raw_data || !labels || !organized_data || !write_pointers || !offsets) return 1;
+    if (!raw_data || !labels || !organized_data || !write_pointers || !offsets || !original_ids) return 1;
 
     sprintf(filename, "%s_ivf_labels.bin", db_prefix);
     FILE* f_labels = fopen(filename, "rb");
@@ -51,6 +52,9 @@ int build_ivf_structure(int k_clusters, int dims, const char* db_prefix) {
     for (int i = 0; i < n_vectors; ++i) {
         int cluster = labels[i];
         int write_idx = write_pointers[cluster];
+        
+        original_ids[write_idx] = i;
+        
         for (int d = 0; d < dims; ++d) {
             organized_data[write_idx * dims + d] = raw_data[i * dims + d];
         }
@@ -63,12 +67,17 @@ int build_ivf_structure(int k_clusters, int dims, const char* db_prefix) {
     sprintf(filename, "%s_ivf_offsets.bin", db_prefix);
     FILE* f_out_offsets = fopen(filename, "wb");
     
+    sprintf(filename, "%s_ivf_id_map.bin", db_prefix);
+    FILE* f_out_ids = fopen(filename, "wb");
+    
     fwrite(organized_data, sizeof(float), (size_t)n_vectors * dims, f_out_data);
     fwrite(offsets, sizeof(ClusterOffset), k_clusters, f_out_offsets);
+    fwrite(original_ids, sizeof(int), n_vectors, f_out_ids);
     
     fclose(f_out_data);
     fclose(f_out_offsets);
+    fclose(f_out_ids);
 
-    free(raw_data); free(labels); free(organized_data); free(write_pointers); free(offsets);
+    free(raw_data); free(labels); free(organized_data); free(write_pointers); free(offsets); free(original_ids);
     return 0;
 }

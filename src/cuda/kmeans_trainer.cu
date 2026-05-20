@@ -61,7 +61,7 @@ __global__ void average_and_check_kernel(float* __restrict__ new_centroids, floa
 extern "C" int train_index_kernel(int k_clusters, int dims, const char* db_prefix, int max_iter) {
     char filename[512];
     sprintf(filename, "%s_offline_embeddings.bin", db_prefix);
-    
+
     FILE* f = fopen(filename, "rb");
     if (!f) return 1;
     fseek(f, 0, SEEK_END);
@@ -90,7 +90,7 @@ extern "C" int train_index_kernel(int k_clusters, int dims, const char* db_prefi
 
     float *d_data_soa, *d_centroids, *d_new_centroids;
     int *d_labels, *d_counts, *d_converged;
-    
+
     cudaMalloc(&d_data_soa, data_bytes);
     cudaMalloc(&d_centroids, centroid_bytes);
     cudaMalloc(&d_new_centroids, centroid_bytes);
@@ -113,10 +113,10 @@ extern "C" int train_index_kernel(int k_clusters, int dims, const char* db_prefi
         optimized_assign_kernel<<<blocks_N, threads>>>(d_data_soa, d_centroids, d_labels, n_vectors, k_clusters, dims);
         cudaMemset(d_new_centroids, 0, centroid_bytes);
         cudaMemset(d_counts, 0, count_bytes);
-        
+
         sum_centroids_kernel_soa<<<blocks_N, threads>>>(d_data_soa, d_labels, d_new_centroids, d_counts, n_vectors, dims);
         average_and_check_kernel<<<blocks_K, threads>>>(d_new_centroids, d_centroids, d_counts, d_converged, k_clusters, dims);
-        
+
         cudaMemcpy(d_centroids, d_new_centroids, centroid_bytes, cudaMemcpyDeviceToDevice);
         cudaMemcpy(&h_converged, d_converged, sizeof(int), cudaMemcpyDeviceToHost);
 
