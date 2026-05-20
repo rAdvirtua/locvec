@@ -1,0 +1,2 @@
+recursive-include src/cuda *.cu *.c *.h
+recursive-include src/bridge *.cu *.c *.h
