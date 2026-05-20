@@ -92,4 +92,5 @@ int init_engine(int dims, const char* db_prefix) {
 
 int train_index(int k, int dims, const char* db_prefix, int max_iter) {
     if (k <= 0 || dims <= 0 || !db_prefix) return -1;
-    return train_index_kernel(k
+    return train_index_kernel(k, dims, db_prefix, max_iter);
+}
