@@ -103,6 +103,9 @@ int vector_search(float* query, int dims, const char* db_prefix) {
 
     int result_idx = run_cluster_search(cluster_data, query, target_count, dims);
     free(cluster_data);
+    if (result_idx < 0) {
+    return -1; 
+    }
 
     return target_offset + result_idx;
 }

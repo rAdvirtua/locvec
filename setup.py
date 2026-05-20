@@ -4,8 +4,13 @@ import subprocess
 from setuptools import setup
 from setuptools.command.build_py import build_py
 from setuptools.command.develop import develop
-
+import shutil
 def compile_cuda():
+    if not shutil.which("nvcc"):
+        raise RuntimeError(
+            "Installation Failed: NVIDIA CUDA Toolkit (nvcc) is required to compile LocVec."
+        )
+
     base_dir = os.path.dirname(__file__)
     target_dir = os.path.join(base_dir, "src", "locvec")
     ext = ".dll" if sys.platform == "win32" else ".so"
@@ -25,9 +30,8 @@ def compile_cuda():
     
     try:
         subprocess.check_call(cmd)
-    except subprocess.CalledProcessError:
-        print("Build Failed")
-        sys.exit(1)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"CUDA Compilation failed during setup. Error: {e}")
 
 class CustomBuildPy(build_py):
     def run(self):
