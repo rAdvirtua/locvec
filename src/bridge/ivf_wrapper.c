@@ -10,6 +10,7 @@ typedef struct {
 float* global_centroids = NULL;
 ClusterOffset* global_offsets = NULL;
 int* global_id_map = NULL;
+float* global_database = NULL;
 int global_k = 0;
 int total_vectors_indexed = 0;
 
@@ -24,26 +25,22 @@ extern "C" {
 int init_engine(int dims, const char* db_prefix) {
     char filename[512];
     
+    // 1. Load Centroids
     sprintf(filename, "%s_ivf_centroids.bin", db_prefix);
     FILE* fc = fopen(filename, "rb");
     if (!fc) return -1;
     fseek(fc, 0, SEEK_END);
     global_k = ftell(fc) / (dims * sizeof(float));
     rewind(fc);
-
     global_centroids = (float*)malloc(global_k * dims * sizeof(float));
     fread(global_centroids, sizeof(float), global_k * dims, fc);
     fclose(fc);
 
+    // 2. Load Offsets
     global_offsets = (ClusterOffset*)malloc(global_k * sizeof(ClusterOffset));
-    
     sprintf(filename, "%s_ivf_offsets.bin", db_prefix);
     FILE* fo = fopen(filename, "rb");
-    if (!fo) {
-        free(global_centroids);
-        global_centroids = NULL;
-        return -2;
-    }
+    if (!fo) return -2;
     fread(global_offsets, sizeof(ClusterOffset), global_k, fo);
     fclose(fo);
 
@@ -52,15 +49,22 @@ int init_engine(int dims, const char* db_prefix) {
         total_vectors_indexed += global_offsets[i].count;
     }
 
+    // 3. Load ID Map
     global_id_map = (int*)malloc(total_vectors_indexed * sizeof(int));
     sprintf(filename, "%s_ivf_id_map.bin", db_prefix);
     FILE* fid = fopen(filename, "rb");
     if (fid) {
         fread(global_id_map, sizeof(int), total_vectors_indexed, fid);
         fclose(fid);
-    } else {
-        free(global_id_map);
-        global_id_map = NULL;
+    }
+
+    // 4. LOAD THE ENTIRE DATABASE INTO RAM CACHE
+    global_database = (float*)malloc((size_t)total_vectors_indexed * dims * sizeof(float));
+    sprintf(filename, "%s_ivf_database.bin", db_prefix);
+    FILE* fd = fopen(filename, "rb");
+    if (fd) {
+        fread(global_database, sizeof(float), (size_t)total_vectors_indexed * dims, fd);
+        fclose(fd);
     }
 
     return 0;
@@ -70,6 +74,7 @@ void cleanup_engine() {
     if (global_centroids) { free(global_centroids); global_centroids = NULL; }
     if (global_offsets) { free(global_offsets); global_offsets = NULL; }
     if (global_id_map) { free(global_id_map); global_id_map = NULL; }
+    if (global_database) { free(global_database); global_database = NULL; }
 }
 
 int train_index(int k, int dims, const char* db_prefix, int max_iter) {
@@ -81,7 +86,7 @@ int build_index(int k, int dims, const char* db_prefix) {
 }
 
 int vector_search(float* query, int dims, const char* db_prefix) {
-    if (!global_centroids || !global_offsets) return -404;
+    if (!global_centroids || !global_offsets || !global_database) return -404;
 
     float min_dist = 1e30f;
     int best_cluster = -1;
@@ -103,28 +108,15 @@ int vector_search(float* query, int dims, const char* db_prefix) {
     int target_offset = global_offsets[best_cluster].start_offset;
     int target_count = global_offsets[best_cluster].count;
 
-    float* cluster_data = (float*)malloc(target_count * dims * sizeof(float));
-    
-    char filename[512];
-    sprintf(filename, "%s_ivf_database.bin", db_prefix);
-    FILE* fd = fopen(filename, "rb");
-    
-    if (!fd) { free(cluster_data); return -2; }
-    
-    fseek(fd, (size_t)target_offset * dims * sizeof(float), SEEK_SET);
-    fread(cluster_data, sizeof(float), (size_t)target_count * dims, fd);
-    fclose(fd);
+    // NO MORE DISK I/O. READ DIRECTLY FROM RAM.
+    float* cluster_data_ptr = global_database + (target_offset * dims);
 
-    int result_idx = run_cluster_search(cluster_data, query, target_count, dims);
-    free(cluster_data);
-
+    int result_idx = run_cluster_search(cluster_data_ptr, query, target_count, dims);
     if (result_idx < 0) return -1;
     
     int ivf_idx = target_offset + result_idx;
+    if (global_id_map) return global_id_map[ivf_idx];
     
-    if (global_id_map) {
-        return global_id_map[ivf_idx];
-    }
     return ivf_idx;
 }
 
