@@ -2,20 +2,15 @@ import os
 import sys
 import subprocess
 import shutil
-from setuptools import setup
+from setuptools import setup, Distribution
 from setuptools.command.build_py import build_py
 from setuptools.command.develop import develop
 
 
-try:
-    from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
-    class bdist_wheel(_bdist_wheel):
-        def finalize_options(self):
-            _bdist_wheel.finalize_options(self)
-            self.root_is_pure = False
-except ImportError:
-    bdist_wheel = None
-
+class BinaryDistribution(Distribution):
+    """Forces the wheel to be strictly hardware-specific (platlib) instead of pure Python (purelib)"""
+    def has_ext_modules(self):
+        return True
 
 def compile_engine():
     base_dir = os.path.dirname(__file__)
@@ -70,13 +65,13 @@ class CustomDevelop(develop):
 
 setup(
     name="locvec",
-    version="1.0.3",  
+    version="1.0.3",
     packages=["locvec"],
     package_dir={"": "src"},
     package_data={"locvec": ["*.so", "*.dll"]},
+    distclass=BinaryDistribution,  
     cmdclass={
         'build_py': CustomBuildPy,
         'develop': CustomDevelop,
-        'bdist_wheel': bdist_wheel,  
     },
 )
