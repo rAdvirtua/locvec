@@ -62,7 +62,7 @@ class CustomDevelop(develop):
 
 setup(
     name="locvec",
-    version="1.0.2",
+    version="1.0.3",
     packages=["locvec"],
     package_dir={"": "src"},
     package_data={"locvec": ["*.so", "*.dll"]},
