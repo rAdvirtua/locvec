@@ -24,12 +24,18 @@ float* global_database = NULL;
 int global_k = 0;
 int total_vectors_indexed = 0;
 
+#ifdef _WIN32
+    #define LOCVEC_API __declspec(dllexport)
+#else
+    #define LOCVEC_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 
-void cleanup_engine() {
+LOCVEC_API void cleanup_engine() {
     if (global_centroids) { free(global_centroids); global_centroids = NULL; }
     if (global_offsets) { free(global_offsets); global_offsets = NULL; }
     if (global_id_map) { free(global_id_map); global_id_map = NULL; }
@@ -46,7 +52,7 @@ void cleanup_engine() {
 }
 
 
-int init_engine(int dims, const char* db_prefix) {
+LOCVEC_API int init_engine(int dims, const char* db_prefix) {
     cleanup_engine();
     char filename[512];
     
@@ -114,7 +120,7 @@ int init_engine(int dims, const char* db_prefix) {
 }
 
 
-int train_index(int k, int dims, const char* db_prefix, int max_iter) {
+LOCVEC_API int train_index(int k, int dims, const char* db_prefix, int max_iter) {
     if (k <= 0 || dims <= 0 || !db_prefix) return -1;
 #ifdef USE_CUDA
     return train_index_kernel(k, dims, db_prefix, max_iter);
@@ -125,13 +131,13 @@ int train_index(int k, int dims, const char* db_prefix, int max_iter) {
 #endif
 }
 
-int build_index(int k, int dims, const char* db_prefix) {
+LOCVEC_API int build_index(int k, int dims, const char* db_prefix) {
     if (k <= 0 || dims <= 0 || !db_prefix) return -1;
     return build_ivf_structure(k, dims, db_prefix);
 }
 
 
-int vector_search(float* query, int dims, const char* db_prefix) {
+LOCVEC_API int vector_search(float* query, int dims, const char* db_prefix) {
     if (!global_centroids || !global_offsets || !global_database || !global_id_map) return -404;
     if (!query || dims <= 0) return -405;
 
