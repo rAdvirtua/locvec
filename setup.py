@@ -1,16 +1,12 @@
 import os
 import sys
 import subprocess
+import shutil
 from setuptools import setup
 from setuptools.command.build_py import build_py
 from setuptools.command.develop import develop
-import shutil
-def compile_cuda():
-    if not shutil.which("nvcc"):
-        raise RuntimeError(
-            "Installation Failed: NVIDIA CUDA Toolkit (nvcc) is required to compile LocVec."
-        )
 
+def compile_engine():
     base_dir = os.path.dirname(__file__)
     target_dir = os.path.join(base_dir, "src", "locvec")
     ext = ".dll" if sys.platform == "win32" else ".so"
@@ -18,34 +14,55 @@ def compile_cuda():
     
     os.makedirs(target_dir, exist_ok=True)
 
-    sources = [
-        "src/cuda/ivf_cuda_backend.cu",
-        "src/cuda/kmeans_trainer.cu",
-        "src/bridge/ivf_wrapper.c",
-        "src/bridge/ivf_allocator.c"
-    ]
+    
+    has_cuda = shutil.which("nvcc") is not None
 
-    print(f"Executing CUDA Build: {output_path}")
-    cmd = ["nvcc", "-Xcompiler", "-fPIC", "-shared", "-o", output_path] + sources
+    if has_cuda:
+        print("[LocVec Build] NVIDIA GPU detected. Building with CUDA support and static linking.")
+        sources = [
+            "src/cuda/ivf_cuda_backend.cu",
+            "src/cuda/kmeans_trainer.cu",
+            "src/bridge/ivf_wrapper.c",
+            "src/bridge/ivf_allocator.c"
+        ]
+        
+        cmd = [
+            "nvcc", "-Xcompiler", "-fPIC", "-shared", 
+            "-DUSE_CUDA", "-o", output_path
+        ] + sources + ["-lcudart_static", "-lculibos"]
+    else:
+        print("[LocVec Build] No NVIDIA GPU detected. Building Universal CPU fallback engine.")
+        sources = [
+            "src/bridge/ivf_wrapper.c",
+            "src/bridge/ivf_allocator.c"
+        ]
+        
+        compiler = os.environ.get("CC", "gcc")
+        cmd = [
+            compiler, "-fPIC", "-shared", "-O3", 
+            "-o", output_path
+        ] + sources
+
+    print(f"Executing Build Command: {' '.join(cmd)}")
     
     try:
         subprocess.check_call(cmd)
     except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"CUDA Compilation failed during setup. Error: {e}")
+        raise RuntimeError(f"Compilation failed during setup. Error: {e}")
 
 class CustomBuildPy(build_py):
     def run(self):
-        compile_cuda()
+        compile_engine()
         super().run()
 
 class CustomDevelop(develop):
     def run(self):
-        compile_cuda()
+        compile_engine()
         super().run()
 
 setup(
     name="locvec",
-    version="0.1.8",
+    version="1.0.1",
     packages=["locvec"],
     package_dir={"": "src"},
     package_data={"locvec": ["*.so", "*.dll"]},

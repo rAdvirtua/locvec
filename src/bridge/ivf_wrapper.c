@@ -2,6 +2,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+
+#ifdef USE_CUDA
+    #include <cuda_runtime.h>
+    extern int run_cluster_search(float* cluster_data, float* query, int count, int dims);
+    extern int train_index_kernel(int k, int dims, const char* db_prefix, int max_iter);
+#endif
+
+
+extern int build_ivf_structure(int k, int dims, const char* db_prefix);
+
 typedef struct {
     int start_offset;
     int count;
@@ -14,22 +24,27 @@ float* global_database = NULL;
 int global_k = 0;
 int total_vectors_indexed = 0;
 
-extern int run_cluster_search(float* cluster_data, float* query, int count, int dims);
-extern int train_index_kernel(int k, int dims, const char* db_prefix, int max_iter);
-extern int build_ivf_structure(int k, int dims, const char* db_prefix);
-
 #ifdef __cplusplus
 extern "C" {
 #endif
+
 
 void cleanup_engine() {
     if (global_centroids) { free(global_centroids); global_centroids = NULL; }
     if (global_offsets) { free(global_offsets); global_offsets = NULL; }
     if (global_id_map) { free(global_id_map); global_id_map = NULL; }
-    if (global_database) { free(global_database); global_database = NULL; }
+    if (global_database) { 
+#ifdef USE_CUDA
+        cudaFreeHost(global_database); 
+#else
+        free(global_database);
+#endif
+        global_database = NULL; 
+    }
     global_k = 0;
     total_vectors_indexed = 0;
 }
+
 
 int init_engine(int dims, const char* db_prefix) {
     cleanup_engine();
@@ -76,8 +91,16 @@ int init_engine(int dims, const char* db_prefix) {
         cleanup_engine(); return -4;
     }
 
-    global_database = (float*)malloc((size_t)total_vectors_indexed * dims * sizeof(float));
+    size_t db_size = (size_t)total_vectors_indexed * dims * sizeof(float);
+    
+#ifdef USE_CUDA
+    cudaError_t err = cudaHostAlloc((void**)&global_database, db_size, cudaHostAllocDefault);
+    if (err != cudaSuccess || !global_database) { cleanup_engine(); return -5; }
+#else
+    global_database = (float*)malloc(db_size);
     if (!global_database) { cleanup_engine(); return -5; }
+#endif
+
     sprintf(filename, "%s_ivf_database.bin", db_prefix);
     FILE* fd = fopen(filename, "rb");
     if (fd) {
@@ -90,15 +113,23 @@ int init_engine(int dims, const char* db_prefix) {
     return 0;
 }
 
+
 int train_index(int k, int dims, const char* db_prefix, int max_iter) {
     if (k <= 0 || dims <= 0 || !db_prefix) return -1;
+#ifdef USE_CUDA
     return train_index_kernel(k, dims, db_prefix, max_iter);
+#else
+    
+    printf("[LocVec] Error: Index training requires a CUDA-enabled GPU.\n");
+    return -99; 
+#endif
 }
 
 int build_index(int k, int dims, const char* db_prefix) {
     if (k <= 0 || dims <= 0 || !db_prefix) return -1;
     return build_ivf_structure(k, dims, db_prefix);
 }
+
 
 int vector_search(float* query, int dims, const char* db_prefix) {
     if (!global_centroids || !global_offsets || !global_database || !global_id_map) return -404;
@@ -131,8 +162,11 @@ int vector_search(float* query, int dims, const char* db_prefix) {
     float* cluster_data_ptr = global_database + ((size_t)target_offset * dims);
     int result_idx = -1;
 
-    // THE HYBRID HARDWARE ROUTER
+#ifdef USE_CUDA
     if (target_count < 2000) {
+#else
+    if (1) { 
+#endif
         float cpu_min_dist = 1e30f;
         for (int i = 0; i < target_count; i++) {
             float dist = 0.0f;
@@ -146,9 +180,12 @@ int vector_search(float* query, int dims, const char* db_prefix) {
                 result_idx = i;
             }
         }
-    } else {
+    } 
+#ifdef USE_CUDA
+    else {
         result_idx = run_cluster_search(cluster_data_ptr, query, target_count, dims);
     }
+#endif
 
     if (result_idx < 0 || result_idx >= target_count) return -1;
     
