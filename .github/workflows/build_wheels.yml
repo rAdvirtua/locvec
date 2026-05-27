@@ -16,6 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install CUDA Toolkit
+        if: matrix.os != 'macos-latest'
+        uses: Jimver/cuda-toolkit@v0.2.18
+        id: cuda-toolkit
+
       - name: Build wheels
         uses: pypa/cibuildwheel@v3.4.1
         env:
