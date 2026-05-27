@@ -25,7 +25,7 @@ jobs:
       - name: Build wheels
         uses: pypa/cibuildwheel@v3.4.1
         env:
-          CIBW_SKIP: "pp* *musllinux*"
+          CIBW_SKIP: "pp* *musllinux* *i686* *win32*"
 
       - uses: actions/upload-artifact@v4
         with:

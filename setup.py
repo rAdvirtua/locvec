@@ -30,21 +30,26 @@ def compile_engine():
             "src/bridge/ivf_wrapper.c",
             "src/bridge/ivf_allocator.c"
         ]
-        cmd = [
-            "nvcc", "-Xcompiler", "-fPIC", "-shared", 
-            "-DUSE_CUDA", "-o", output_path
-        ] + sources + ["-lcudart_static", "-lculibos"]
+        if sys.platform == "win32":
+            cmd = [
+                "nvcc", "-shared", "-DUSE_CUDA", "-o", output_path
+            ] + sources
+        else:
+            cmd = [
+                "nvcc", "-Xcompiler", "-fPIC", "-shared", 
+                "-DUSE_CUDA", "-o", output_path
+            ] + sources + ["-lcudart_static", "-lculibos"]
     else:
         print("[LocVec Build] No NVIDIA GPU detected. Building Universal CPU fallback engine.")
         sources = [
             "src/bridge/ivf_wrapper.c",
             "src/bridge/ivf_allocator.c"
         ]
-        compiler = os.environ.get("CC", "gcc")
-        cmd = [
-            compiler, "-fPIC", "-shared", "-O3", 
-            "-o", output_path
-        ] + sources
+        if sys.platform == "win32":
+            cmd = ["cl.exe", "/O2", "/LD", "/Fe:" + output_path] + sources
+        else:
+           compiler = os.environ.get("CC", "gcc")
+           cmd = [compiler, "-fPIC", "-shared", "-O3","-o", output_path] + sources
 
     print(f"Executing Build Command: {' '.join(cmd)}")
     
