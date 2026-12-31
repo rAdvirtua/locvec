@@ -28,27 +28,37 @@ jobs:
         with:
           cuda: '12.6.3'
 
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4.1
+      # Proven green on ubuntu-latest: cibuildwheel v2.22.0 uses manylinux_2_28 with GCC <= 13 (CUDA 12.6 compatible)
+      - name: Build wheels (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        uses: pypa/cibuildwheel@v2.22.0
         env:
+          CIBW_BUILD_VERBOSITY: 1
           CIBW_SKIP: "pp* *musllinux* *i686* *win32*"
           CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          # Install minimal CUDA 12.6 toolkit inside manylinux Docker container so nvcc is visible
           CIBW_BEFORE_ALL_LINUX: >
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo &&
             dnf install -y --setopt=install_weak_deps=False cuda-nvcc-12-6 cuda-cudart-devel-12-6 libcublas-devel-12-6
           CIBW_ENVIRONMENT_LINUX: >-
             PATH="/usr/local/cuda-12.6/bin:$PATH"
             LOCVEC_REQUIRE_CUDA="1"
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
+            auditwheel repair --exclude libcublas.so.12 --exclude libcublasLt.so.12 --exclude libcuda.so.1 -w {dest_dir} {wheel}
+
+      # Proven green on macos-latest (and windows-2022)
+      - name: Build wheels (Windows / macOS)
+        if: matrix.os != 'ubuntu-latest'
+        uses: pypa/cibuildwheel@v3.4.1
+        env:
+          CIBW_BUILD_VERBOSITY: 1
+          CIBW_SKIP: "*musllinux* *i686* *win32*"
+          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
           CIBW_ENVIRONMENT_WINDOWS: >-
             LOCVEC_REQUIRE_CUDA="1"
           CIBW_ENVIRONMENT_MACOS: >-
             LOCVEC_CPU_ONLY="1"
             CC="clang"
-          # Reuse PyTorch's bundled libcublas/libcudart at runtime so wheels stay ~1-2 MB
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
-            auditwheel repair --exclude libcublas.so.12 --exclude libcublasLt.so.12 --exclude libcuda.so.1 -w {dest_dir} {wheel}
           CIBW_BEFORE_BUILD_WINDOWS: "echo Building Windows wheel (CUDA + CPU fallback)"
 
       - uses: actions/upload-artifact@v4
