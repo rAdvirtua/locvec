@@ -425,22 +425,32 @@ __global__ void fast_quantize_and_centroid_1q_kernel(
     float inv_scale = (range > 1e-12f) ? (255.0f / range) : 0.0f;
 
     unsigned int lsu = 0;
+    float lhat_n2 = 0.0f;
     for (int d = tid; d < dims; d += blockDim.x) {
         int q = max(0, min(255, __float2int_rn((s_query[d] - mn) * inv_scale)));
         out_q_codes[d] = (uint8_t)q;
         lsu += (unsigned int)q;
+        float xh = fmaf(scale, (float)q, mn);
+        lhat_n2 = fmaf(xh, xh, lhat_n2);
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lsu += __shfl_xor_sync(0xFFFFFFFF, lsu, off);
-    if (lane == 0) s_su[wid] = (float)lsu;
+    for (int off = 16; off > 0; off >>= 1) {
+        lsu += __shfl_xor_sync(0xFFFFFFFF, lsu, off);
+        lhat_n2 += __shfl_xor_sync(0xFFFFFFFF, lhat_n2, off);
+    }
+    if (lane == 0) { s_su[wid] = (float)lsu; s_n2[wid] = lhat_n2; }
     __syncthreads();
     if (wid == 0) {
         float su = (lane < nw) ? s_su[lane] : 0.0f;
+        float hn2 = (lane < nw) ? s_n2[lane] : 0.0f;
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) su += __shfl_xor_sync(0xFFFFFFFF, su, off);
+        for (int off = 4; off > 0; off >>= 1) {
+            su += __shfl_xor_sync(0xFFFFFFFF, su, off);
+            hn2 += __shfl_xor_sync(0xFFFFFFFF, hn2, off);
+        }
         if (lane == 0) {
             float w = fmaf((float)dims, mn, scale * su);
-            out_q_meta[0] = make_float4(s_n2[0], scale, mn, w);
+            out_q_meta[0] = make_float4(hn2, scale, mn, w);
         }
     }
 
@@ -515,22 +525,32 @@ __global__ void quantize_sq8_u8_kernel(
     float inv_scale = (range > 1e-12f) ? (255.0f / range) : 0.0f;
 
     unsigned int lsu = 0;
+    float lhat_n2 = 0.0f;
     for (int d = threadIdx.x; d < dims; d += blockDim.x) {
         int q = max(0, min(255, __float2int_rn((v[d] - mn) * inv_scale)));
         c[d] = (uint8_t)q;
         lsu += (unsigned int)q;
+        float xh = fmaf(scale, (float)q, mn);
+        lhat_n2 = fmaf(xh, xh, lhat_n2);
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lsu += __shfl_xor_sync(0xFFFFFFFF, lsu, off);
-    if (lane == 0) s_su[wid] = (float)lsu;
+    for (int off = 16; off > 0; off >>= 1) {
+        lsu += __shfl_xor_sync(0xFFFFFFFF, lsu, off);
+        lhat_n2 += __shfl_xor_sync(0xFFFFFFFF, lhat_n2, off);
+    }
+    if (lane == 0) { s_su[wid] = (float)lsu; s_n2[wid] = lhat_n2; }
     __syncthreads();
     if (wid == 0) {
         float su = (lane < nw) ? s_su[lane] : 0.0f;
+        float hn2 = (lane < nw) ? s_n2[lane] : 0.0f;
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) su += __shfl_xor_sync(0xFFFFFFFF, su, off);
+        for (int off = 4; off > 0; off >>= 1) {
+            su += __shfl_xor_sync(0xFFFFFFFF, su, off);
+            hn2 += __shfl_xor_sync(0xFFFFFFFF, hn2, off);
+        }
         if (lane == 0) {
             float w = is_query ? fmaf((float)dims, mn, scale * su) : su;
-            out_meta[r] = make_float4(s_n2[0], scale, mn, w);
+            out_meta[r] = make_float4(hn2, scale, mn, w);
         }
     }
 }
