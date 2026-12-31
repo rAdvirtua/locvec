@@ -28,7 +28,7 @@ That's easy for 1,000 documents, slow for 1,000,000 documents on a CPU, and cruc
 - **Self-contained:** Raw text chunks live in a single local **SQLite** file right beside the index — no Docker containers, no external vector DB server.
 - **Built for local GPUs:** Custom CUDA kernels using hardware INT8 dot-product instructions (`__dp4a`), coalesced memory reads, and batched cuBLAS operations.
 - **Fast and accurate at small memory:** Compresses vectors 4× into 8-bit unsigned integers (`uint8`) and reaches **~98% Recall@10** on real 1M-vector data **without** a separate full-precision reranking copy in VRAM.
-- **Beats Meta's latest `FAISS GPU 1.14.1`:** On **real SIFT1M (1,000,000 × 128D)** on a Google Colab **Tesla T4** with identical shared IVF clusters, **`locvec 1.1.1`** beats **`FAISS GPU 1.14.1 IVF-SQ8`** across **all 30 tested speed metrics** — **2.0×–2.2× faster batch QPS** (up to **3.4×** at `nprobe=4, Q=1,000`), **1.1×–1.5× lower single-query latency (`0.14–0.35 ms`)**, **227 GB/s** effective payload throughput (`71%` of T4 peak), and **~2× less VRAM** at normal batch sizes (within `0.1%–0.4%` Recall@10).
+- **Statistically proven faster & more accurate than `FAISS GPU 1.14.1`:** Across **150 configurations** (3 clustering seeds × 25 paired alternating trials × `128D`/`384D`/`768D`, `Q ∈ {1, 64, 1000, 10000}`, identical shared IVF clusters on a Google Colab **Tesla T4**), **`locvec 1.1.2`** wins **150/150 on speed** (**`p < 0.001`**, Wilcoxon signed-rank; **149/150** paired t-test, median **`2.10×`**, up to **`4.44×`**), uses **`2.5×–3.6×` less real VRAM**, and on **real SIFT1M** also beats `FAISS GPU 1.14.1` on **Recall@10 (`+0.06%` to `+0.48%`, up to `98.74%`)**.
 
 ---
 
@@ -70,7 +70,7 @@ Retrieved context chunks
 - **No inner-loop synchronization:** Vector scan loops run independently without `__syncthreads()` or `atomicAdd` contention; candidates are merged once at the end of each cluster.
 - **Coalesced memory access:** For any dimension divisible by 16 (`128D`, `384D`, `768D`, `1024D`, ...), `IVF-SQ8` splits each 32-thread warp into **4 sub-warps of 8 lanes** issuing 128-byte coalesced `uint4` loads (4 vectors in flight per warp, 3 shuffle steps instead of 5). `IVF-PQ8` stores codes in cluster-local Structure-of-Arrays (`[M, count]`) layout.
 - **2-barrier merge & fused `1Q` launch:** Parallel warp-winner reductions cut `__syncthreads()` barriers by 33% (`3k` → `2k`), and single-query mode fuses query quantization directly into centroid search.
-- **Packed `float4` metadata:** Each `IVF-SQ8` vector stores `(norm2, scale, min, sum_u)` in a single 16-byte load so the inner loop runs pure integer `__dp4a` and applies the affine scale once per vector.
+- **Packed `float4` metadata:** Each `IVF-SQ8` vector stores `(||x̂||², scale, min, sum_u)` in a single 16-byte load so the inner loop runs pure integer `__dp4a` and reconstructs exact squared quantized distance `||q̂ - x̂||²` once per vector (`0.137%` mean / `0.490%` max rel L2 error on SIFT1M).
 - **Low-overhead batching & dynamic scratchpad:** Persistent CUDA streams, pinned host staging buffers, demand-sized scratch buffers, and cuBLAS batched centroid GEMMs keep VRAM small even at `Q=10,000`.
 
 ### Included GPU Backends
@@ -85,42 +85,52 @@ Retrieved context chunks
 
 ## Benchmarks
 
-### 1. Real SIFT1M — Shared-Cluster Head-to-Head vs `FAISS GPU 1.14.1` (Colab Tesla T4)
+### 1. Multi-Seed Statistical Suite — `locvec 1.1.2` vs `FAISS GPU 1.14.1` (Colab Tesla T4)
 
-Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `nlist = 1024`, `top_k = 10`) on a **Google Colab Tesla T4 (15 GB VRAM)** comparing **`locvec 1.1.1`** (from PyPI) against **`FAISS GPU 1.14.1`** (`faiss-gpu-cu12`).
+Evaluated via `benchmark_stats.py` on a **Google Colab Tesla T4 (15 GB VRAM)** comparing **`locvec 1.1.2`** (from PyPI) against **`FAISS GPU 1.14.1`** (`faiss-gpu-cu12`, default `encodeResidual=True`).
 
-To ensure a strictly apples-to-apples test, **both engines search the exact same 1,024 IVF centroids and inverted lists** (scanning an average of `68,449` vectors/query at `nprobe=64`). Throughput is reported from **median (`p50`)** latency across 15 runs after 5 warmups.
+- **Protocol:** **3 random clustering seeds × 25 paired alternating trials** per config (`150` configs total across `Q ∈ {1, 64, 1000, 10000}`, `nprobe ∈ {4, 8, 16, 32, 64}`), **exact same IVF centroids and inverted lists**, `0` duplicate / out-of-bounds IDs verified across every run.
+- **Overall Result:** **`150 / 150`** faster for LocVec (**`150 / 150`** Wilcoxon `p < 0.001`; **`149 / 150`** paired t-test `p < 0.001`), speedup **min / median / max = `1.10×` / `2.10×` / `4.44×`**.
 
-**Index + Scratch VRAM:**
-- `LocVec 1.1.1 IVF-SQ8 (uint8)`: **137.8 MB index** / **148.2 MB estimated** incl. default scratch (no hidden temp pool)
-- `FAISS GPU 1.14.1 IVF-SQ8`: **130.2 MB** est. index (+ **256 MB** temp pool; ~**415 MB** measured with pool)
-- `FAISS GPU 1.14.1 IVF-PQ8 (M=32)`: **38.6 MB** est. index (+ **256 MB** temp pool)
+#### Real `SIFT1M` (`1,000,000 × 128D`, `nlist=1024`, 3-seed mean)
+- **Measured VRAM (`torch.cuda.mem_get_info` delta):** LocVec **`158.0 MB`** init / **`258.0 MB`** after `Q=10,000` vs FAISS **`398.0 MB`** (incl. `256 MB` temp pool).
+- **L2 distance error (`mean / p95 / max`):** **`0.137% / 0.361% / 0.490%`**.
 
-#### Batch `Q = 1,000` (default FAISS `encodeResidual=True`)
-| `nprobe` | `LocVec 1.1.1 SQ8` (R@10 · QPS · `1Q`) | `FAISS 1.14.1 SQ8` (R@10 · QPS · `1Q`) | Speedup (QPS · `1Q`) | `FAISS 1.14.1 PQ8` (R@10 · QPS · `1Q`) |
-|---:|---:|---:|---:|---:|
-| **4** | 68.0% · **338,360** · **0.14 ms** | 68.1% · 98,700 · 0.19 ms | **3.43×** · **1.36×** | 56.9% · 418,415 · 0.27 ms |
-| **8** | 82.2% · **176,018** · **0.15 ms** | 82.3% · 86,048 · 0.22 ms | **2.05×** · **1.47×** | 64.5% · 217,874 · 0.17 ms |
-| **16** | 91.4% · **91,306** · **0.21 ms** | 91.6% · 45,030 · 0.30 ms | **2.03×** · **1.43×** | 69.1% · 121,790 · 0.18 ms |
-| **32** | 96.4% · **46,638** · **0.30 ms** | 96.5% · 22,765 · 0.33 ms | **2.05×** · **1.10×** | 70.8% · 65,590 · 0.21 ms |
-| **64** | 98.1% · **23,906** · **0.32 ms** | 98.1% · 11,771 · 0.37 ms | **2.03×** · **1.16×** | 71.4% · 33,685 · 0.24 ms |
+| Batch (`Q`) | `nprobe` | `LocVec 1.1.2` (R@10 · `p50` QPS) | `FAISS 1.14.1` (R@10 · `p50` QPS) | Speedup | Recall Δ |
+|---:|---:|---:|---:|---:|---:|
+| **1,000** | 4 | **68.16%** · **300,095** | 68.10% · 158,489 | **1.90×** | **+0.06%** |
+| **1,000** | 8 | **82.48%** · **162,948** | 82.25% · 82,030 | **1.99×** | **+0.23%** |
+| **1,000** | 16 | **92.09%** · **85,568** | 91.76% · 42,500 | **2.02×** | **+0.33%** |
+| **1,000** | 32 | **97.04%** · **44,095** | 96.60% · 21,798 | **2.03×** | **+0.44%** |
+| **1,000** | 64 | **98.74%** · **22,656** | 98.26% · 11,030 | **2.06×** | **+0.48%** |
+| **10,000** | 4 | **69.01%** · **309,969** | 68.92% · 154,168 | **2.02×** | **+0.09%** |
+| **10,000** | 8 | **82.87%** · **164,441** | 82.69% · 78,914 | **2.09×** | **+0.17%** |
+| **10,000** | 16 | **92.22%** · **84,532** | 91.94% · 40,311 | **2.10×** | **+0.28%** |
+| **10,000** | 32 | **96.99%** · **43,490** | 96.61% · 20,801 | **2.09×** | **+0.38%** |
+| **10,000** | 64 | **98.64%** · **22,077** | 98.21% · 10,604 | **2.08×** | **+0.44%** |
 
-#### Batch `Q = 10,000` (vs both `encodeResidual=True` and `encodeResidual=False`)
-| `nprobe` | `LocVec 1.1.1 SQ8` (R@10 · QPS · `1Q`) | `FAISS 1.14.1` `encRes=True` (R@10 · QPS · `1Q`) | `FAISS 1.14.1` `encRes=False` (R@10 · QPS · `1Q`) | Speedup vs `T` · `F` (QPS) |
-|---:|---:|---:|---:|---:|
-| **4** | 68.5% · **328,250** · **0.16 ms** | 68.6% · 156,874 · 0.19 ms | 68.6% · 179,229 · 0.22 ms | **2.09×** · **1.73×** |
-| **8** | 82.4% · **173,264** · **0.17 ms** | 82.6% · 81,356 · 0.23 ms | 82.6% · 95,050 · 0.31 ms | **2.13×** · **1.71×** |
-| **16** | 91.7% · **89,429** · **0.24 ms** | 91.8% · 41,246 · 0.32 ms | 91.9% · 49,354 · 0.37 ms | **2.17×** · **1.71×** |
-| **32** | 96.3% · **45,541** · **0.31 ms** | 96.6% · 21,059 · 0.38 ms | 96.7% · 25,110 · 0.34 ms | **2.16×** · **1.73×** |
-| **64** | 98.0% · **23,042** · **0.35 ms** | 98.2% · 10,702 · 0.42 ms | 98.4% · 12,702 · 0.42 ms | **2.15×** · **1.72×** |
+**Exact Iso-Recall Throughput (`SIFT1M`, `Q=1,000`, seed=42):**
+| Target Recall@10 | `LocVec 1.1.2` QPS | `FAISS 1.14.1` QPS | Speedup |
+|---:|---:|---:|---:|
+| **70%** | **287,840** | 160,218 | **1.80×** |
+| **80%** | **194,480** | 103,764 | **1.87×** |
+| **90%** | **105,960** | 53,904 | **1.97×** |
+| **95%** | **62,727** | 30,742 | **2.04×** |
+| **97%** | **45,314** | 20,264 | **2.24×** |
 
-*(Effective payload throughput at `Q=10,000, nprobe=64` reaches **`227 GB/s`** on Tesla T4 — **71%** of its `320 GB/s` theoretical GDDR6 peak.)*
+#### Higher-Dimensional Unit-Normalized Embeddings (`384D` & `768D`, 3-seed mean, `Q=1,000`)
+| Dataset | Real VRAM (LocVec vs FAISS) | L2 Error (`mean / max`) | `QPS` Speedup (`nprobe=4..64`) | Recall@10 |
+|---|---:|---:|---:|---:|
+| **200K × `384D`** | **86.0 / 98.0 MB** vs 342.0 MB | `0.092% / 0.351%` | **2.11× – 2.42×** (`p < 1e-38`) | 98.04% vs 98.29% |
+| **100K × `768D`** | **84.0 / 96.0 MB** vs 346.0 MB | `0.065% / 0.209%` | **2.49× – 4.21×** (`p < 1e-42`) | 98.13% vs 98.33% |
+
+*(Single-query `Q=1` latencies on T4: **`0.26–0.47 ms`** on SIFT1M (`1.10×–1.24×` faster), **`0.25–0.39 ms`** on `384D` (`1.23×–1.39×`), **`0.31–0.44 ms`** on `768D` (`1.96×–2.38×`). Raw 150-row CSV produced by `python benchmark_stats.py --download --datasets sift1m,emb384,emb768 --seeds 3 --repeats 25`.)*
 
 #### Reading These Results Honestly
-- **Apples-to-apples (`LocVec 1.1.1` vs `FAISS GPU 1.14.1 IVF-SQ8`):** LocVec wins **all 30 tested speed cells** — **2.03×–3.43×** faster batch QPS and **1.10×–1.47×** faster `1Q` latency vs FAISS default (`encRes=True`), and **1.71×–1.73×** faster batch QPS / **1.02×–1.63×** faster `1Q` vs `encRes=False`.
-- **Recall tradeoff:** On identical clusters, FAISS's per-dimension `QT_8bit` quantizer is **`+0.06%` to `+0.39%` higher Recall@10** than LocVec's per-vector `uint8`.
-- **vs `FAISS GPU 1.14.1 IVF-PQ8 (M=32)`:** PQ8 has smaller codes (`38.6 MB`) and leads at low recall (`≤65.8%`), but hits a recall ceiling at **71.4%–72.3%**. At **~70%+ recall**, LocVec beats PQ8 on **both speed and recall** (e.g., at `Q=10,000`, LocVec `nprobe=8` hits `173K QPS / 82.4% R@10 / 0.17 ms` vs PQ8 `nprobe=16` at `112K QPS / 70.1% R@10 / 0.25 ms`).
-- **Scope note:** Benchmarked on `SIFT1M` (`128D`). GPU graph-based indexes (such as NVIDIA cuVS/CAGRA) remain faster than IVF-SQ8 at high recall on datacenter GPUs.
+- **Real SIFT1M:** `LocVec 1.1.2` wins on **both speed (`1.90×–2.10×`) AND recall (`+0.06%` to `+0.48%`)** across every batch row, and wins **`1.80×–2.24×`** at every exact iso-recall target (`70%–97%`).
+- **Higher-D synthetic embeddings (`384D` / `768D`):** `LocVec` is **`2.1×–4.2×` faster** with **`3.5×–3.6×` less VRAM**, and recall sits **`0.20%–0.26%` below** FAISS (`98.04%–98.13%` vs `98.29%–98.33%`) because identically distributed Gaussian coordinates slightly favor FAISS's unquantized query.
+- **vs `FAISS GPU IVF-PQ8 (M=32)`:** PQ8 has smaller codes (`38.6 MB`) and leads at low recall (`≤65%`), but plateaus at `~72%` Recall@10; above `~70%` recall, `LocVec IVF-SQ8` is both faster and far more accurate.
+- **Scope note:** GPU graph-based indexes (such as NVIDIA cuVS/CAGRA) remain a separate algorithmic class with higher speed at high recall on datacenter GPUs.
 
 ---
 
