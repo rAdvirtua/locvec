@@ -27,7 +27,7 @@ That's easy for 1,000 documents, slow for 1,000,000 documents on a CPU, and cruc
 - **Self-contained:** Raw text chunks live in a single local **SQLite** file right beside the index — no Docker containers, no external vector DB server.
 - **Built for local GPUs:** Custom CUDA kernels tailored for modern NVIDIA GPUs using hardware INT8 dot-product instructions (`__dp4a`), coalesced memory reads, and batched cuBLAS operations.
 - **High accuracy with small memory:** Compresses vectors 4× into 8-bit unsigned integers (`uint8`) and achieves **up to 98.1% Recall@10** on real 1M-vector data **without** needing a separate full-precision reranking copy in VRAM.
-- **Fast on real workloads:** On **real SIFT1M (1,000,000 × 128D vectors)** on a laptop **RTX 3050 (4 GB VRAM)**, LocVec's default **`IVF-SQ8`** engine beats **`FAISS GPU 1.7.4 IVF-SQ8`** by **1.17×–1.21× on batch throughput** with **higher Recall@10** at every tested setting.
+- **Fast on real workloads:** On **real SIFT1M (1,000,000 × 128D vectors)** on a laptop **RTX 3050 (4 GB VRAM)**, LocVec's default **`IVF-SQ8`** engine beats **`FAISS GPU 1.9.0 IVF-SQ8`** (both on CUDA 12.6) on **Recall@10, batch throughput (1.04×–1.13×), and single-query latency (1.05×–1.63×)** across every tested setting.
 
 ---
 
@@ -85,7 +85,7 @@ Retrieved context chunks
 
 ### Real SIFT1M — Head-to-Head vs `FAISS GPU`
 
-Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `1,000` real queries, `nlist = 1024`, `top_k = 10`) on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM)** (`LocVec` built with CUDA 12.6 vs `conda-forge` `faiss-gpu 1.7.4` built with CUDA 11.2).
+Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `1,000` real queries, `nlist = 1024`, `top_k = 10`) on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM)** — **both `LocVec` and `FAISS GPU 1.9.0` running on CUDA 12.6**.
 
 - **Recall@10** — fraction of the true 10 closest neighbors found *(higher is better)*.
 - **QPS** — queries per second in a batch of 1,000 *(higher is better)*.
@@ -93,21 +93,21 @@ Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `1,
 
 **Total VRAM Used:**
 - `LocVec IVF-SQ8 (uint8)`: **137.8 MB index** / **176.5 MB total** (including batch scratch)
-- `FAISS GPU IVF-SQ8`: **130.2 MB index** (+ 256 MB temp pool)
-- `FAISS GPU IVF-PQ8 (M=32)`: **38.6 MB index** (+ 256 MB temp pool)
+- `FAISS GPU 1.9.0 IVF-SQ8`: **130.2 MB index** (+ 256 MB temp pool)
+- `FAISS GPU 1.9.0 IVF-PQ8 (M=32)`: **38.6 MB index** (+ 256 MB temp pool)
 
-| `nprobe` | `LocVec IVF-SQ8` (R@10 · QPS · 1-Q) | `FAISS GPU IVF-SQ8` (R@10 · QPS · 1-Q) | Speedup vs FAISS SQ8 | `FAISS GPU IVF-PQ8` (R@10 · QPS · 1-Q) |
+| `nprobe` | `LocVec IVF-SQ8` (R@10 · QPS · 1-Q) | `FAISS GPU 1.9.0 SQ8` (R@10 · QPS · 1-Q) | Speedup (QPS · 1-Q) | `FAISS GPU 1.9.0 PQ8` (R@10 · QPS · 1-Q) |
 |---:|---:|---:|---:|---:|
-| **4** | **68.0%** · **146,098** · **0.28 ms** | 67.6% · 121,561 · 0.40 ms | **1.20×** | 56.9% · 293,505 · 0.41 ms |
-| **8** | **82.2%** · **76,859** · **0.39 ms** | 81.4% · 65,316 · 0.61 ms | **1.18×** | 64.5% · 170,993 · 0.39 ms |
-| **16** | **91.4%** · **39,728** · **0.53 ms** | 91.2% · 34,045 · 0.58 ms | **1.17×** | 69.1% · 101,480 · 0.38 ms |
-| **32** | **96.4%** · **20,557** · 0.53 ms | 96.1% · 17,050 · **0.52 ms** | **1.21×** | 70.8% · 55,950 · 0.43 ms |
-| **64** | **98.1%** · **10,467** · **0.57 ms** | 98.0% · 8,756 · 0.72 ms | **1.20×** | 71.4% · 28,365 · 0.42 ms |
+| **4** | **68.0%** · **144,638** · **0.28 ms** | 67.6% · 136,775 · 0.34 ms | **1.06×** · **1.21×** | 56.9% · 294,221 · 0.39 ms |
+| **8** | **82.2%** · **77,987** · **0.35 ms** | 81.4% · 69,036 · 0.57 ms | **1.13×** · **1.63×** | 64.5% · 177,866 · 0.31 ms |
+| **16** | **91.4%** · **41,009** · **0.52 ms** | 91.2% · 36,461 · 0.62 ms | **1.12×** · **1.19×** | 69.1% · 105,252 · 0.30 ms |
+| **32** | **96.4%** · **20,366** · **0.56 ms** | 96.1% · 18,710 · 0.70 ms | **1.09×** · **1.25×** | 70.8% · 55,922 · 0.35 ms |
+| **64** | **98.1%** · **10,372** · **0.55 ms** | 98.0% · 9,983 · 0.58 ms | **1.04×** · **1.05×** | 71.4% · 28,428 · 0.41 ms |
 
 #### Reading These Results Honestly
-- **Apples-to-apples (`LocVec IVF-SQ8` vs `FAISS GPU IVF-SQ8`):** LocVec wins on **both** Recall@10 (`+0.1%` to `+0.8%`) and batch QPS (**1.17×–1.21×**) at every tested `nprobe`, and delivers lower single-query latency at `nprobe = 4, 8, 16, 64`.
-- **vs `FAISS GPU IVF-PQ8 (M=32)`:** Because PQ8 reads 4× fewer bytes per vector, it is ~2.5× faster below ~71% recall. However, PQ8 hits an accuracy ceiling at **71.4%**, while `LocVec IVF-SQ8` scales cleanly up to **98.1% Recall@10**.
-- **Environment note:** Local Windows `conda-forge` builds provide `faiss-gpu 1.7.4` (CUDA 11.2); newer Linux `faiss-gpu` releases or GPU graph-based engines (such as NVIDIA cuVS/CAGRA) offer stronger performance at high recall on datacenter GPUs.
+- **Apples-to-apples (`LocVec IVF-SQ8` vs `FAISS GPU 1.9.0 IVF-SQ8`):** LocVec wins **15 out of 15 metrics** — higher Recall@10 (`+0.1%` to `+0.8%`), faster batch QPS (**1.04×–1.13×**), and lower single-query latency (**1.05×–1.63×**) at every tested `nprobe`.
+- **vs `FAISS GPU 1.9.0 IVF-PQ8 (M=32)`:** Because PQ8 reads 4× fewer bytes per vector, it is ~2.5× faster below ~71% recall. However, PQ8 hits an accuracy ceiling at **71.4%**, while `LocVec IVF-SQ8` scales cleanly up to **98.1% Recall@10**.
+- **Environment note:** Tested on `faiss-gpu 1.9.0` (CUDA 12.6, the latest Windows `conda-forge` build compatible with driver `566.07` / CUDA `12.7`). Newer Linux `faiss-gpu` releases or GPU graph-based engines (such as NVIDIA cuVS/CAGRA) offer stronger performance at high recall on datacenter GPUs.
 
 ---
 
