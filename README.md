@@ -28,7 +28,7 @@ That's easy for 1,000 documents, slow for 1,000,000 documents on a CPU, and cruc
 - **Self-contained:** Raw text chunks live in a single local **SQLite** file right beside the index — no Docker containers, no external vector DB server.
 - **Built for local GPUs:** Custom CUDA kernels using hardware INT8 dot-product instructions (`__dp4a`), coalesced memory reads, and batched cuBLAS operations.
 - **Fast and accurate at small memory:** Compresses vectors 4× into 8-bit unsigned integers (`uint8`) and reaches **~98% Recall@10** on real 1M-vector data **without** a separate full-precision reranking copy in VRAM.
-- **Competitive with Meta's latest `FAISS GPU 1.14.1`:** On **real SIFT1M (1,000,000 × 128D)** on a Google Colab **Tesla T4** with identical shared IVF clusters, `LocVec 1.1.0` runs **+5% to +22% faster** than `FAISS GPU 1.14.1` at `Q=10,000` (within `0.1%–0.4%` Recall@10) and uses **less than half the VRAM** at normal batch sizes (`197.1 MB` vs `415.2 MB`). On a laptop **RTX 3050 (4 GB VRAM)**, it beats `FAISS GPU 1.9.0` across all 15 tested metrics.
+- **Competitive with Meta's latest `FAISS GPU 1.14.1`:** On **real SIFT1M (1,000,000 × 128D)** on a Google Colab **Tesla T4** with identical shared IVF clusters, `LocVec 1.1.0` runs **+5% to +22% faster** than `FAISS GPU 1.14.1` at `Q=10,000` (within `0.1%–0.4%` Recall@10) and uses **less than half the VRAM** at normal batch sizes (`197.1 MB` vs `415.2 MB`). On a laptop **RTX 3050 (4 GB VRAM)**, the latest `main` build runs **2.0×–2.4× faster** than `FAISS GPU 1.7.4` on shared clusters (`18,015 QPS` at `98.1%` Recall@10, `177.6 GB/s` effective payload throughput).
 
 ---
 
@@ -109,22 +109,27 @@ To ensure a strictly apples-to-apples test, **both engines search the exact same
 - **Same-cluster batch speed:** When forced onto identical IVF lists, `LocVec 1.1.0` beats `FAISS GPU 1.14.1` by **+4.8% to +21.6%** across every tested `Q=10,000` setting (with tight `p50` ≈ `p95`), and **+6.9% to +40.0%** at `Q=1,000` (tied on `p50` at `nprobe=16, encRes=False`; faster on `min` at `20.05 ms` vs `21.69 ms`).
 - **Same-cluster recall:** FAISS's per-dimension `QT_8bit` quantizer is slightly sharper on identical clusters (**+0.06% to +0.39% Recall@10** vs LocVec's per-vector `uint8`).
 - **Single-query (`1-Q`) & `PQ8` note (T4, separate clusterings):** In a separate `Q=1,000` sweep where FAISS trained its own clusters, `FAISS 1.14.1 SQ8` had lower single-query latency (`0.21–0.36 ms` vs LocVec's `0.26–0.64 ms`). `FAISS GPU PQ8 (M=32)` is faster below `~65%` recall and uses smaller codes (`38.6 MB`), but plateaus at `71.4%` Recall@10 — above `~68%` recall, `LocVec IVF-SQ8` is both faster and substantially more accurate.
-- **Large-batch VRAM caveat:** At `max_batch=512`, LocVec uses **197.1 MB** real VRAM (less than half of FAISS's **415.2 MB** with its default `256 MB` temp pool). However, at `Q=10,000`, LocVec's scratch allocator currently reserves worst-case `128 × 64` candidate buffers (~`713 MB` scratch on top of the index), even when `top_k=10` and `nprobe < 128`. Sizing scratch dynamically is planned for a follow-up release.
+- **Large-batch VRAM caveat:** The PyPI `1.1.0` release above reserved worst-case `128 × 64` candidate scratch buffers (~`713 MB` extra at `Q=10,000`). This is **fixed on `main`** via demand-sized scratch buffers (real VRAM delta dropped to **165.7 MB** at init and **272.6 MB** after `Q=10,000, nprobe=64, top_k=10` on RTX 3050).
 - **Scope note:** Benchmarked on `SIFT1M` (`128D`). GPU graph-based indexes (such as NVIDIA cuVS/CAGRA) remain faster than IVF-SQ8 at high recall on datacenter GPUs.
 
 ---
 
-### 2. Laptop GPU Check — `LocVec` vs `FAISS GPU 1.9.0` (RTX 3050 4 GB)
+### 2. Laptop GPU Check — `LocVec` (`main` build) vs `FAISS GPU 1.7.4` (RTX 3050 4 GB)
 
-Evaluated on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM)** — both running on **CUDA 12.6** (`N=1,000,000`, `D=128`, `Q=1,000`, `nlist=1024`, `top_k=10`, best-of-5 timing):
+Evaluated on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM)** using **identical shared IVF clusters** (`N=1,000,000`, `D=128`, `Q=1,000`, `nlist=1024`, `top_k=10`, median `p50` timing):
 
-| `nprobe` | `LocVec IVF-SQ8` (R@10 · QPS · 1-Q) | `FAISS GPU 1.9.0 SQ8` (R@10 · QPS · 1-Q) | Speedup (QPS · 1-Q) | `FAISS GPU 1.9.0 PQ8` (R@10 · QPS · 1-Q) |
+- **`LocVec IVF-SQ8 (uint8)`:** **148.2 MB** estimated (`165.7 MB` real `cudaMemGetInfo` delta at init; **`272.6 MB`** after `Q=10,000, nprobe=64, top_k=10`)
+- **`FAISS GPU 1.7.4 SQ8 (res)`:** **130.2 MB** index (+ 256 MB temp pool)
+
+| `nprobe` | `LocVec IVF-SQ8` (R@10 · QPS · 1-Q) | `FAISS GPU 1.7.4 SQ8` (R@10 · QPS · 1-Q) | Speedup (QPS · 1-Q) | `FAISS GPU 1.7.4 PQ8` (R@10 · QPS · 1-Q) |
 |---:|---:|---:|---:|---:|
-| **4** | **68.0%** · **144,638** · **0.28 ms** | 67.6% · 136,775 · 0.34 ms | **1.06×** · **1.21×** | 56.9% · 294,221 · 0.39 ms |
-| **8** | **82.2%** · **77,987** · **0.35 ms** | 81.4% · 69,036 · 0.57 ms | **1.13×** · **1.63×** | 64.5% · 177,866 · 0.31 ms |
-| **16** | **91.4%** · **41,009** · **0.52 ms** | 91.2% · 36,461 · 0.62 ms | **1.12×** · **1.19×** | 69.1% · 105,252 · 0.30 ms |
-| **32** | **96.4%** · **20,366** · **0.56 ms** | 96.1% · 18,710 · 0.70 ms | **1.09×** · **1.25×** | 70.8% · 55,922 · 0.35 ms |
-| **64** | **98.1%** · **10,372** · **0.55 ms** | 98.0% · 9,983 · 0.58 ms | **1.04×** · **1.05×** | 71.4% · 28,428 · 0.41 ms |
+| **4** | 68.0% · **225,693** · **0.26 ms** | 68.1% · 95,234 · 0.47 ms | **2.37×** · **1.81×** | 56.9% · 304,692 · 0.43 ms |
+| **8** | 82.2% · **130,438** · **0.31 ms** | 82.3% · 61,051 · 0.51 ms | **2.14×** · **1.65×** | 64.5% · 176,460 · 0.53 ms |
+| **16** | 91.4% · **68,063** · **0.30 ms** | 91.6% · 32,791 · 0.69 ms | **2.08×** · **2.30×** | 69.1% · 102,548 · 0.36 ms |
+| **32** | 96.4% · **34,094** · **0.36 ms** | 96.5% · 17,026 · 0.54 ms | **2.00×** · **1.50×** | 70.8% · 55,327 · 0.39 ms |
+| **64** | 98.1% · **18,015** · **0.35 ms** | 98.1% · 8,528 · 0.83 ms | **2.11×** · **2.37×** | 71.4% · 26,441 · 0.42 ms |
+
+*(On `Q=10,000` on the same RTX 3050: `249,682` QPS @ `nprobe=4`, `69,991` QPS @ `nprobe=16`, `18,411` QPS @ `nprobe=64` — `177.6 GB/s` effective payload throughput on a `192 GB/s` card. Note: `FAISS 1.7.4` is older than Linux `FAISS 1.14.1`; re-running on Colab T4 after publishing the next wheel will measure these kernel gains against `1.14.1`.)*
 
 ---
 

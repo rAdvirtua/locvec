@@ -93,6 +93,7 @@ __device__ __forceinline__ void warp_reduce_argmin_tid(float& val, int& idx) {
 
 // Block-wide argmin over thread-local FastRegTopK<KT>; emits sorted exact top-k!
 // NOTE: s_warp_vals/s_warp_idxs must have >= 32 elements.
+// Uses 2 __syncthreads() per step (all warps reduce warp winners in parallel).
 template <int KT>
 __device__ __forceinline__ void block_merge_reg_topk_to_global(
     FastRegTopK<KT>& tk,
@@ -119,20 +120,23 @@ __device__ __forceinline__ void block_merge_reg_topk_to_global(
         }
         __syncthreads();
 
-        float bv = (lane < nw) ? s_warp_vals[lane] : FLT_MAX;
-        int bi = (lane < nw) ? s_warp_idxs[lane] : -1;
-        warp_reduce_argmin_tid(bv, bi);
-        if (tid == 0) {
-            s_warp_vals[0] = bv;
-            s_warp_idxs[0] = bi;
-        }
-        __syncthreads();
+        // Every warp independently reduces the nw warp winners -> eliminates 1 barrier/step!
+        float wv = (lane < nw) ? s_warp_vals[lane] : FLT_MAX;
+        int win_tid = (lane < nw) ? s_warp_idxs[lane] : -1;
+        warp_reduce_argmin_tid(wv, win_tid);
 
-        float wv = s_warp_vals[0];
-        int win_tid = s_warp_idxs[0];
+        if (wv >= FLT_MAX) {
+            if (tid == 0) {
+                for (int r = step; r < k; ++r) {
+                    if (out_idx) out_idx[r] = -1;
+                    if (out_dst) out_dst[r] = FLT_MAX;
+                }
+            }
+            break;
+        }
         if (tid == win_tid) {
             int raw_id = tk.idx[0];
-            if (wv < FLT_MAX && raw_id >= 0) {
+            if (raw_id >= 0) {
                 if (id_map != nullptr && raw_id < total_vectors) {
                     if (out_idx) out_idx[step] = id_map[raw_id];
                 } else {
@@ -146,15 +150,6 @@ __device__ __forceinline__ void block_merge_reg_topk_to_global(
             tk.pop_front();
         }
         __syncthreads();
-        if (wv >= FLT_MAX) {
-            if (tid == 0) {
-                for (int r = step + 1; r < k; ++r) {
-                    if (out_idx) out_idx[r] = -1;
-                    if (out_dst) out_dst[r] = FLT_MAX;
-                }
-            }
-            break;
-        }
     }
 }
 
@@ -354,6 +349,9 @@ struct IVFSQ8Pool {
     int* d_id_map = nullptr;
 
     int max_batch = 0;
+    int max_nprobe = 0;
+    int max_top_k = 0;
+    size_t max_cand_total = 0;
     float* d_queries = nullptr;
     uint8_t* d_q_codes = nullptr;     // [max_batch, dims]
     float4* d_q_meta = nullptr;       // [max_batch] (norm2, scale, min_val, hat_sum_q)
@@ -373,6 +371,100 @@ struct IVFSQ8Pool {
 };
 
 static IVFSQ8Pool g_sq8;
+
+// Fused single-query SQ8 quantization + centroid selection (saves 1 kernel launch & 1 global round-trip!)
+__global__ void fast_quantize_and_centroid_1q_kernel(
+    const float* __restrict__ centroids,
+    const float* __restrict__ query,
+    int n_centroids, int dims, int nprobe,
+    uint8_t* __restrict__ out_q_codes,
+    float4* __restrict__ out_q_meta,
+    int* __restrict__ out_clusters
+) {
+    __shared__ float s_wv[32];
+    __shared__ int s_wi[32];
+    __shared__ float s_min[8], s_max[8], s_n2[8], s_su[8];
+    extern __shared__ float s_query[];
+
+    int tid = threadIdx.x;
+    int lane = tid & 31, wid = tid >> 5, nw = blockDim.x >> 5;
+
+    float lmin = FLT_MAX, lmax = -FLT_MAX, ln2 = 0.0f;
+    for (int d = tid; d < dims; d += blockDim.x) {
+        float x = query[d];
+        s_query[d] = x;
+        lmin = fminf(lmin, x);
+        lmax = fmaxf(lmax, x);
+        ln2 = fmaf(x, x, ln2);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmin = fminf(lmin, __shfl_xor_sync(0xFFFFFFFF, lmin, off));
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFF, lmax, off));
+        ln2 += __shfl_xor_sync(0xFFFFFFFF, ln2, off);
+    }
+    if (lane == 0) { s_min[wid] = lmin; s_max[wid] = lmax; s_n2[wid] = ln2; }
+    __syncthreads();
+    if (wid == 0) {
+        float mn = (lane < nw) ? s_min[lane] : FLT_MAX;
+        float mx = (lane < nw) ? s_max[lane] : -FLT_MAX;
+        float s = (lane < nw) ? s_n2[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            mn = fminf(mn, __shfl_xor_sync(0xFFFFFFFF, mn, off));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, off));
+            s += __shfl_xor_sync(0xFFFFFFFF, s, off);
+        }
+        if (lane == 0) { s_min[0] = mn; s_max[0] = mx; s_n2[0] = s; }
+    }
+    __syncthreads();
+
+    float mn = s_min[0], mx = s_max[0];
+    float range = mx - mn;
+    float scale = (range > 1e-12f) ? (range / 255.0f) : 1.0f;
+    float inv_scale = (range > 1e-12f) ? (255.0f / range) : 0.0f;
+
+    unsigned int lsu = 0;
+    for (int d = tid; d < dims; d += blockDim.x) {
+        int q = max(0, min(255, __float2int_rn((s_query[d] - mn) * inv_scale)));
+        out_q_codes[d] = (uint8_t)q;
+        lsu += (unsigned int)q;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lsu += __shfl_xor_sync(0xFFFFFFFF, lsu, off);
+    if (lane == 0) s_su[wid] = (float)lsu;
+    __syncthreads();
+    if (wid == 0) {
+        float su = (lane < nw) ? s_su[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) su += __shfl_xor_sync(0xFFFFFFFF, su, off);
+        if (lane == 0) {
+            float w = fmaf((float)dims, mn, scale * su);
+            out_q_meta[0] = make_float4(s_n2[0], scale, mn, w);
+        }
+    }
+
+    FastRegTopK<FAST_KT> tk;
+    tk.init();
+    int vec4 = dims >> 2;
+    for (int c = tid; c < n_centroids; c += blockDim.x) {
+        const float4* cp = reinterpret_cast<const float4*>(centroids + (size_t)c * dims);
+        const float4* qp = reinterpret_cast<const float4*>(s_query);
+        float acc = 0.0f;
+        for (int v = 0; v < vec4; ++v) {
+            float4 cv = cp[v];
+            float4 qv = qp[v];
+            float d0 = cv.x - qv.x, d1 = cv.y - qv.y, d2 = cv.z - qv.z, d3 = cv.w - qv.w;
+            acc = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3, acc))));
+        }
+        for (int d = vec4 << 2; d < dims; ++d) {
+            float df = centroids[(size_t)c * dims + d] - s_query[d];
+            acc = fmaf(df, df, acc);
+        }
+        tk.insert(acc, c);
+    }
+    block_merge_reg_topk_to_global<FAST_KT>(tk, nprobe, s_wv, s_wi, out_clusters, nullptr, nullptr, 0);
+}
 
 // Full 8-bit affine unsigned uint8 quantization: x_d ≈ min_x + scale_x * u_d, u_d ∈ [0..255]
 // Stores meta = (norm2, scale, min_val, sum_u) for DB (is_query=false)
@@ -493,27 +585,65 @@ __global__ void ivfsq8_scan_kernel(
     tk.init();
 
     int iter = 0;
-    for (int local_v = wid; local_v < count; local_v += num_warps, ++iter) {
-        int vec_idx = start + local_v;
-        const unsigned int* vp = reinterpret_cast<const unsigned int*>(codes + (size_t)vec_idx * dims);
-        unsigned int udot = 0u;
-        for (int i = lane; i < num_u32; i += 32) {
-            udot = __dp4a(vp[i], s_q_u32[i], udot);
+    if (dims == 128) {
+        // Fast path for 128D: 4 sub-warps of 8 lanes per warp, 128B-aligned uint4 loads!
+        // Each sub-warp issues a full 128B cache-line load (4x ILP, 3 shuffles vs 5).
+        int swid = lane >> 3;       // 0..3
+        int slane = lane & 7;       // 0..7
+        int vecs_per_iter = num_warps << 2;
+        uint4 q4 = reinterpret_cast<const uint4*>(s_q_u32)[slane];
+
+        for (int base_v = wid << 2; base_v < count; base_v += vecs_per_iter, ++iter) {
+            int local_v = base_v + swid;
+            bool valid = (local_v < count);
+            int vec_idx = start + local_v;
+            unsigned int udot = 0u;
+            if (valid) {
+                uint4 v4 = reinterpret_cast<const uint4*>(codes + (size_t)vec_idx * 128)[slane];
+                udot = __dp4a(v4.x, q4.x, udot);
+                udot = __dp4a(v4.y, q4.y, udot);
+                udot = __dp4a(v4.z, q4.z, udot);
+                udot = __dp4a(v4.w, q4.w, udot);
+            }
+            udot += __shfl_down_sync(0xFFFFFFFF, udot, 4);
+            udot += __shfl_down_sync(0xFFFFFFFF, udot, 2);
+            udot += __shfl_down_sync(0xFFFFFFFF, udot, 1);
+
+            float dist = FLT_MAX;
+            if (slane == 0 && valid) {
+                float4 m = meta[vec_idx]; // (x_n2, x_scale, x_min, x_sum_u)
+                float dot_term = fmaf(m.z, hat_sum_q, m.y * fmaf(q_min, m.w, q_scale * (float)udot));
+                dist = fmaf(-2.0f, dot_term, m.x + q_n2);
+                if (dist < 0.0f) dist = 0.0f;
+            }
+            dist = __shfl_sync(0xFFFFFFFF, dist, swid << 3);
+            if (valid && slane == (iter & 7)) {
+                tk.insert(dist, vec_idx);
+            }
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            udot += __shfl_down_sync(0xFFFFFFFF, udot, off);
-        }
-        float dist = 0.0f;
-        if (lane == 0) {
-            float4 m = meta[vec_idx]; // (x_n2, x_scale, x_min, x_sum_u)
-            float dot_term = fmaf(m.z, hat_sum_q, m.y * fmaf(q_min, m.w, q_scale * (float)udot));
-            dist = fmaf(-2.0f, dot_term, m.x + q_n2);
-            if (dist < 0.0f) dist = 0.0f;
-        }
-        dist = __shfl_sync(0xFFFFFFFF, dist, 0);
-        if (lane == (iter & 31)) {
-            tk.insert(dist, vec_idx);
+    } else {
+        for (int local_v = wid; local_v < count; local_v += num_warps, ++iter) {
+            int vec_idx = start + local_v;
+            const unsigned int* vp = reinterpret_cast<const unsigned int*>(codes + (size_t)vec_idx * dims);
+            unsigned int udot = 0u;
+            for (int i = lane; i < num_u32; i += 32) {
+                udot = __dp4a(vp[i], s_q_u32[i], udot);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                udot += __shfl_down_sync(0xFFFFFFFF, udot, off);
+            }
+            float dist = 0.0f;
+            if (lane == 0) {
+                float4 m = meta[vec_idx]; // (x_n2, x_scale, x_min, x_sum_u)
+                float dot_term = fmaf(m.z, hat_sum_q, m.y * fmaf(q_min, m.w, q_scale * (float)udot));
+                dist = fmaf(-2.0f, dot_term, m.x + q_n2);
+                if (dist < 0.0f) dist = 0.0f;
+            }
+            dist = __shfl_sync(0xFFFFFFFF, dist, 0);
+            if (lane == (iter & 31)) {
+                tk.insert(dist, vec_idx);
+            }
         }
     }
 
@@ -522,33 +652,73 @@ __global__ void ivfsq8_scan_kernel(
     );
 }
 
-static bool ensure_sq8_scratch(int batch) {
-    if (batch <= g_sq8.max_batch) return true;
-    if (g_sq8.d_queries) cudaFree(g_sq8.d_queries);
-    if (g_sq8.d_q_codes) cudaFree(g_sq8.d_q_codes);
-    if (g_sq8.d_q_meta) cudaFree(g_sq8.d_q_meta);
-    if (g_sq8.d_dots) cudaFree(g_sq8.d_dots);
-    if (g_sq8.d_probes) cudaFree(g_sq8.d_probes);
-    if (g_sq8.d_cand_idx) cudaFree(g_sq8.d_cand_idx);
-    if (g_sq8.d_cand_dst) cudaFree(g_sq8.d_cand_dst);
-    if (g_sq8.d_out_idx) cudaFree(g_sq8.d_out_idx);
-    if (g_sq8.d_out_dst) cudaFree(g_sq8.d_out_dst);
-    if (g_sq8.h_pin_idx) cudaFreeHost(g_sq8.h_pin_idx);
-    if (g_sq8.h_pin_dst) cudaFreeHost(g_sq8.h_pin_dst);
+static bool ensure_sq8_scratch(int batch, int nprobe, int top_k) {
+    if (batch < 1) batch = 1;
+    if (nprobe < 1) nprobe = 1;
+    if (top_k < 1) top_k = 1;
+    size_t need_cand = (size_t)batch * (size_t)nprobe * (size_t)top_k;
 
-    cudaError_t e = cudaSuccess;
-    if ((e = cudaMalloc(&g_sq8.d_queries, (size_t)batch * g_sq8.dims * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_q_codes, (size_t)batch * g_sq8.dims * sizeof(uint8_t))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_q_meta, (size_t)batch * sizeof(float4))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_dots, (size_t)batch * g_sq8.n_centroids * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_probes, (size_t)batch * FAST_MAX_NPROBE * sizeof(int))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_cand_idx, (size_t)batch * FAST_MAX_NPROBE * FAST_MAX_TOP_K * sizeof(int))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_cand_dst, (size_t)batch * FAST_MAX_NPROBE * FAST_MAX_TOP_K * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_out_idx, (size_t)batch * FAST_MAX_TOP_K * sizeof(int))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_sq8.d_out_dst, (size_t)batch * FAST_MAX_TOP_K * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaHostAlloc(&g_sq8.h_pin_idx, (size_t)batch * FAST_MAX_TOP_K * sizeof(int), cudaHostAllocDefault)) != cudaSuccess) return false;
-    if ((e = cudaHostAlloc(&g_sq8.h_pin_dst, (size_t)batch * FAST_MAX_TOP_K * sizeof(float), cudaHostAllocDefault)) != cudaSuccess) return false;
-    g_sq8.max_batch = batch;
+    if (batch > g_sq8.max_batch) {
+        if (g_sq8.d_queries) { cudaFree(g_sq8.d_queries); g_sq8.d_queries = nullptr; }
+        if (g_sq8.d_q_codes) { cudaFree(g_sq8.d_q_codes); g_sq8.d_q_codes = nullptr; }
+        if (g_sq8.d_q_meta) { cudaFree(g_sq8.d_q_meta); g_sq8.d_q_meta = nullptr; }
+        if (g_sq8.d_dots) { cudaFree(g_sq8.d_dots); g_sq8.d_dots = nullptr; }
+        if (g_sq8.d_probes) { cudaFree(g_sq8.d_probes); g_sq8.d_probes = nullptr; }
+        if (g_sq8.d_out_idx) { cudaFree(g_sq8.d_out_idx); g_sq8.d_out_idx = nullptr; }
+        if (g_sq8.d_out_dst) { cudaFree(g_sq8.d_out_dst); g_sq8.d_out_dst = nullptr; }
+        if (g_sq8.h_pin_idx) { cudaFreeHost(g_sq8.h_pin_idx); g_sq8.h_pin_idx = nullptr; }
+        if (g_sq8.h_pin_dst) { cudaFreeHost(g_sq8.h_pin_dst); g_sq8.h_pin_dst = nullptr; }
+        int target_np = (nprobe > g_sq8.max_nprobe) ? nprobe : g_sq8.max_nprobe;
+        int target_k = (top_k > g_sq8.max_top_k) ? top_k : g_sq8.max_top_k;
+        g_sq8.max_batch = 0;
+
+        if (cudaMalloc(&g_sq8.d_queries, (size_t)batch * g_sq8.dims * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_q_codes, (size_t)batch * g_sq8.dims * sizeof(uint8_t)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_q_meta, (size_t)batch * sizeof(float4)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_dots, (size_t)batch * g_sq8.n_centroids * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_probes, (size_t)batch * (size_t)target_np * sizeof(int)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_out_idx, (size_t)batch * (size_t)target_k * sizeof(int)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_out_dst, (size_t)batch * (size_t)target_k * sizeof(float)) != cudaSuccess ||
+            cudaHostAlloc(&g_sq8.h_pin_idx, (size_t)batch * (size_t)target_k * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&g_sq8.h_pin_dst, (size_t)batch * (size_t)target_k * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        g_sq8.max_batch = batch;
+        g_sq8.max_nprobe = target_np;
+        g_sq8.max_top_k = target_k;
+    } else {
+        if (nprobe > g_sq8.max_nprobe) {
+            if (g_sq8.d_probes) { cudaFree(g_sq8.d_probes); g_sq8.d_probes = nullptr; }
+            g_sq8.max_nprobe = 0;
+            if (cudaMalloc(&g_sq8.d_probes, (size_t)g_sq8.max_batch * (size_t)nprobe * sizeof(int)) != cudaSuccess) return false;
+            g_sq8.max_nprobe = nprobe;
+        }
+        if (top_k > g_sq8.max_top_k) {
+            if (g_sq8.d_out_idx) { cudaFree(g_sq8.d_out_idx); g_sq8.d_out_idx = nullptr; }
+            if (g_sq8.d_out_dst) { cudaFree(g_sq8.d_out_dst); g_sq8.d_out_dst = nullptr; }
+            if (g_sq8.h_pin_idx) { cudaFreeHost(g_sq8.h_pin_idx); g_sq8.h_pin_idx = nullptr; }
+            if (g_sq8.h_pin_dst) { cudaFreeHost(g_sq8.h_pin_dst); g_sq8.h_pin_dst = nullptr; }
+            g_sq8.max_top_k = 0;
+            if (cudaMalloc(&g_sq8.d_out_idx, (size_t)g_sq8.max_batch * (size_t)top_k * sizeof(int)) != cudaSuccess ||
+                cudaMalloc(&g_sq8.d_out_dst, (size_t)g_sq8.max_batch * (size_t)top_k * sizeof(float)) != cudaSuccess ||
+                cudaHostAlloc(&g_sq8.h_pin_idx, (size_t)g_sq8.max_batch * (size_t)top_k * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&g_sq8.h_pin_dst, (size_t)g_sq8.max_batch * (size_t)top_k * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+                return false;
+            }
+            g_sq8.max_top_k = top_k;
+        }
+    }
+
+    if (need_cand > g_sq8.max_cand_total) {
+        if (g_sq8.d_cand_idx) { cudaFree(g_sq8.d_cand_idx); g_sq8.d_cand_idx = nullptr; }
+        if (g_sq8.d_cand_dst) { cudaFree(g_sq8.d_cand_dst); g_sq8.d_cand_dst = nullptr; }
+        g_sq8.max_cand_total = 0;
+        if (cudaMalloc(&g_sq8.d_cand_idx, need_cand * sizeof(int)) != cudaSuccess ||
+            cudaMalloc(&g_sq8.d_cand_dst, need_cand * sizeof(float)) != cudaSuccess) {
+            return false;
+        }
+        g_sq8.max_cand_total = need_cand;
+    }
     return true;
 }
 
@@ -571,7 +741,8 @@ extern "C" void cleanup_ivfsq8_pool() {
     if (g_sq8.d_out_dst) { cudaFree(g_sq8.d_out_dst); g_sq8.d_out_dst = nullptr; }
     if (g_sq8.h_pin_idx) { cudaFreeHost(g_sq8.h_pin_idx); g_sq8.h_pin_idx = nullptr; }
     if (g_sq8.h_pin_dst) { cudaFreeHost(g_sq8.h_pin_dst); g_sq8.h_pin_dst = nullptr; }
-    g_sq8.max_batch = 0; g_sq8.total_vectors = 0; g_sq8.dims = 0; g_sq8.n_centroids = 0; g_sq8.initialized = false;
+    g_sq8.max_batch = 0; g_sq8.max_nprobe = 0; g_sq8.max_top_k = 0; g_sq8.max_cand_total = 0;
+    g_sq8.total_vectors = 0; g_sq8.dims = 0; g_sq8.n_centroids = 0; g_sq8.initialized = false;
 }
 
 extern "C" int init_ivfsq8_from_memory(
@@ -608,19 +779,22 @@ extern "C" int init_ivfsq8_from_memory(
     }
     cudaFree(d_tmp_db);
 
-    cudaMalloc(&g_sq8.centroids, (size_t)n_centroids * dims * sizeof(float));
+    if (cudaMalloc(&g_sq8.centroids, (size_t)n_centroids * dims * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_sq8.c_norms2, (size_t)n_centroids * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_sq8.cluster_offsets, (size_t)n_centroids * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&g_sq8.cluster_counts, (size_t)n_centroids * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&g_sq8.d_id_map, (size_t)n_vectors * sizeof(int)) != cudaSuccess) {
+        cleanup_ivfsq8_pool();
+        return -7;
+    }
     cudaMemcpyAsync(g_sq8.centroids, h_centroids, (size_t)n_centroids * dims * sizeof(float), cudaMemcpyHostToDevice, g_fast_stream);
-    cudaMalloc(&g_sq8.c_norms2, (size_t)n_centroids * sizeof(float));
     fast_row_norms2_kernel<<<n_centroids, 128, 0, g_fast_stream>>>(g_sq8.centroids, n_centroids, dims, g_sq8.c_norms2);
-    cudaMalloc(&g_sq8.cluster_offsets, (size_t)n_centroids * sizeof(int));
-    cudaMalloc(&g_sq8.cluster_counts, (size_t)n_centroids * sizeof(int));
     cudaMemcpyAsync(g_sq8.cluster_offsets, h_offsets, (size_t)n_centroids * sizeof(int), cudaMemcpyHostToDevice, g_fast_stream);
     cudaMemcpyAsync(g_sq8.cluster_counts, h_counts, (size_t)n_centroids * sizeof(int), cudaMemcpyHostToDevice, g_fast_stream);
-    cudaMalloc(&g_sq8.d_id_map, (size_t)n_vectors * sizeof(int));
     cudaMemcpyAsync(g_sq8.d_id_map, h_id_map, (size_t)n_vectors * sizeof(int), cudaMemcpyHostToDevice, g_fast_stream);
 
-    if (!ensure_sq8_scratch(512)) { cleanup_ivfsq8_pool(); return -7; }
-    if (cudaStreamSynchronize(g_fast_stream) != cudaSuccess) { cleanup_ivfsq8_pool(); return -8; }
+    if (!ensure_sq8_scratch(512, 64, 16)) { cleanup_ivfsq8_pool(); return -8; }
+    if (cudaStreamSynchronize(g_fast_stream) != cudaSuccess) { cleanup_ivfsq8_pool(); return -9; }
     g_sq8.initialized = true;
     printf("[LocVec] IVF-SQ8 (uint8 __dp4a, zero-sync) Pool initialized: %d vecs, %d dims, %d centroids (%.1f MB)\n",
            n_vectors, dims, n_centroids,
@@ -675,18 +849,19 @@ extern "C" int ivfsq8_search_batch(
     if (top_k > FAST_MAX_TOP_K) top_k = FAST_MAX_TOP_K;
 
     ensure_fast_runtime();
-    if (!ensure_sq8_scratch(n_queries)) return -3;
+    if (!ensure_sq8_scratch(n_queries, nprobe, top_k)) return -3;
 
     cudaMemcpyAsync(g_sq8.d_queries, queries, (size_t)n_queries * dims * sizeof(float), cudaMemcpyHostToDevice, g_fast_stream);
-    quantize_sq8_u8_kernel<<<n_queries, 128, 0, g_fast_stream>>>(
-        g_sq8.d_queries, n_queries, dims, true, g_sq8.d_q_codes, g_sq8.d_q_meta
-    );
 
     if (n_queries == 1) {
-        fast_centroid_search_1q_kernel<<<1, 128, (size_t)dims * sizeof(float), g_fast_stream>>>(
-            g_sq8.centroids, g_sq8.d_queries, g_sq8.n_centroids, dims, nprobe, g_sq8.d_probes
+        fast_quantize_and_centroid_1q_kernel<<<1, 128, (size_t)dims * sizeof(float), g_fast_stream>>>(
+            g_sq8.centroids, g_sq8.d_queries, g_sq8.n_centroids, dims, nprobe,
+            g_sq8.d_q_codes, g_sq8.d_q_meta, g_sq8.d_probes
         );
     } else {
+        quantize_sq8_u8_kernel<<<n_queries, 128, 0, g_fast_stream>>>(
+            g_sq8.d_queries, n_queries, dims, true, g_sq8.d_q_codes, g_sq8.d_q_meta
+        );
         compute_centroid_dots_cublas(g_sq8.d_queries, g_sq8.centroids, n_queries, g_sq8.n_centroids, dims, g_sq8.d_dots);
         fast_select_nprobe_batch_kernel<<<n_queries, 128, 0, g_fast_stream>>>(
             g_sq8.d_dots, g_sq8.c_norms2, n_queries, g_sq8.n_centroids, nprobe, g_sq8.d_probes
@@ -727,11 +902,10 @@ extern "C" size_t get_ivfsq8_vram_bytes() {
                      + (size_t)g_sq8.n_centroids * (g_sq8.dims * 4 + 12)
                      + (size_t)g_sq8.total_vectors * 4;
     size_t scratch_bytes = (size_t)g_sq8.max_batch * (
-        g_sq8.dims * 5 + 16 + g_sq8.n_centroids * 4
-        + FAST_MAX_NPROBE * 4
-        + FAST_MAX_NPROBE * FAST_MAX_TOP_K * 8
-        + FAST_MAX_TOP_K * 8
-    );
+        (size_t)g_sq8.dims * 5 + 16 + (size_t)g_sq8.n_centroids * 4
+        + (size_t)g_sq8.max_nprobe * 4
+        + (size_t)g_sq8.max_top_k * 8
+    ) + g_sq8.max_cand_total * 8;
     return idx_bytes + scratch_bytes;
 }
 
@@ -903,28 +1077,30 @@ __global__ void ivfrabitq_scan_kernel(
 
 static bool ensure_rbq_scratch(int batch) {
     if (batch <= g_rbq.max_batch) return true;
-    if (g_rbq.d_queries) cudaFree(g_rbq.d_queries);
-    if (g_rbq.d_q_rot) cudaFree(g_rbq.d_q_rot);
-    if (g_rbq.d_dots) cudaFree(g_rbq.d_dots);
-    if (g_rbq.d_probes) cudaFree(g_rbq.d_probes);
-    if (g_rbq.d_cand_idx) cudaFree(g_rbq.d_cand_idx);
-    if (g_rbq.d_cand_dst) cudaFree(g_rbq.d_cand_dst);
-    if (g_rbq.d_out_idx) cudaFree(g_rbq.d_out_idx);
-    if (g_rbq.d_out_dst) cudaFree(g_rbq.d_out_dst);
-    if (g_rbq.h_pin_idx) cudaFreeHost(g_rbq.h_pin_idx);
-    if (g_rbq.h_pin_dst) cudaFreeHost(g_rbq.h_pin_dst);
+    if (g_rbq.d_queries) { cudaFree(g_rbq.d_queries); g_rbq.d_queries = nullptr; }
+    if (g_rbq.d_q_rot) { cudaFree(g_rbq.d_q_rot); g_rbq.d_q_rot = nullptr; }
+    if (g_rbq.d_dots) { cudaFree(g_rbq.d_dots); g_rbq.d_dots = nullptr; }
+    if (g_rbq.d_probes) { cudaFree(g_rbq.d_probes); g_rbq.d_probes = nullptr; }
+    if (g_rbq.d_cand_idx) { cudaFree(g_rbq.d_cand_idx); g_rbq.d_cand_idx = nullptr; }
+    if (g_rbq.d_cand_dst) { cudaFree(g_rbq.d_cand_dst); g_rbq.d_cand_dst = nullptr; }
+    if (g_rbq.d_out_idx) { cudaFree(g_rbq.d_out_idx); g_rbq.d_out_idx = nullptr; }
+    if (g_rbq.d_out_dst) { cudaFree(g_rbq.d_out_dst); g_rbq.d_out_dst = nullptr; }
+    if (g_rbq.h_pin_idx) { cudaFreeHost(g_rbq.h_pin_idx); g_rbq.h_pin_idx = nullptr; }
+    if (g_rbq.h_pin_dst) { cudaFreeHost(g_rbq.h_pin_dst); g_rbq.h_pin_dst = nullptr; }
+    g_rbq.max_batch = 0;
 
-    cudaError_t e = cudaSuccess;
-    if ((e = cudaMalloc(&g_rbq.d_queries, (size_t)batch * g_rbq.dims * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_q_rot, (size_t)batch * g_rbq.dims * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_dots, (size_t)batch * g_rbq.n_centroids * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_probes, (size_t)batch * FAST_MAX_NPROBE * sizeof(int))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_cand_idx, (size_t)batch * FAST_MAX_NPROBE * FAST_MAX_TOP_K * sizeof(int))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_cand_dst, (size_t)batch * FAST_MAX_NPROBE * FAST_MAX_TOP_K * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_out_idx, (size_t)batch * FAST_MAX_TOP_K * sizeof(int))) != cudaSuccess) return false;
-    if ((e = cudaMalloc(&g_rbq.d_out_dst, (size_t)batch * FAST_MAX_TOP_K * sizeof(float))) != cudaSuccess) return false;
-    if ((e = cudaHostAlloc(&g_rbq.h_pin_idx, (size_t)batch * FAST_MAX_TOP_K * sizeof(int), cudaHostAllocDefault)) != cudaSuccess) return false;
-    if ((e = cudaHostAlloc(&g_rbq.h_pin_dst, (size_t)batch * FAST_MAX_TOP_K * sizeof(float), cudaHostAllocDefault)) != cudaSuccess) return false;
+    if (cudaMalloc(&g_rbq.d_queries, (size_t)batch * g_rbq.dims * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_q_rot, (size_t)batch * g_rbq.dims * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_dots, (size_t)batch * g_rbq.n_centroids * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_probes, (size_t)batch * FAST_MAX_NPROBE * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_cand_idx, (size_t)batch * FAST_MAX_NPROBE * FAST_MAX_TOP_K * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_cand_dst, (size_t)batch * FAST_MAX_NPROBE * FAST_MAX_TOP_K * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_out_idx, (size_t)batch * FAST_MAX_TOP_K * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&g_rbq.d_out_dst, (size_t)batch * FAST_MAX_TOP_K * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc(&g_rbq.h_pin_idx, (size_t)batch * FAST_MAX_TOP_K * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&g_rbq.h_pin_dst, (size_t)batch * FAST_MAX_TOP_K * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        return false;
+    }
     g_rbq.max_batch = batch;
     return true;
 }
