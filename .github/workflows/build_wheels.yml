@@ -9,26 +9,27 @@ jobs:
   build_wheels:
     name: Build wheels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-2022, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup MSVC
-        if: matrix.os == 'windows-latest'
+        if: startsWith(matrix.os, 'windows')
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install CUDA Toolkit (Windows host)
-        if: matrix.os == 'windows-latest'
-        uses: Jimver/cuda-toolkit@v0.2.18
+        if: startsWith(matrix.os, 'windows')
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.6.3'
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.22.0
+        uses: pypa/cibuildwheel@v3.4.1
         env:
           CIBW_SKIP: "pp* *musllinux* *i686* *win32*"
           CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
@@ -44,10 +45,10 @@ jobs:
             LOCVEC_REQUIRE_CUDA="1"
           CIBW_ENVIRONMENT_MACOS: >-
             LOCVEC_CPU_ONLY="1"
+            CC="clang"
           # Reuse PyTorch's bundled libcublas/libcudart at runtime so wheels stay ~1-2 MB
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
             auditwheel repair --exclude libcublas.so.12 --exclude libcublasLt.so.12 --exclude libcuda.so.1 -w {dest_dir} {wheel}
-          # Skip bundling MSVC/CUDA runtime DLLs outside PyTorch's lib dir
           CIBW_BEFORE_BUILD_WINDOWS: "echo Building Windows wheel (CUDA + CPU fallback)"
 
       - uses: actions/upload-artifact@v4
