@@ -1,14 +1,16 @@
 #!/usr/bin/env python
 """
-Fair, focused iso-recall benchmark on REAL SIFT1M (1,000,000 x 128D, Q=1000).
+Fair, shared-cluster iso-recall benchmark on REAL SIFT1M (1,000,000 x 128D).
 
 Usage:
-    python benchmark_sift1m.py --download   # downloads SIFT1M (~168 MB) if missing
-    python benchmark_sift1m.py              # runs benchmark using data/sift/sift/
+    python benchmark_sift1m.py --download                 # downloads SIFT1M (~168 MB) if missing
+    python benchmark_sift1m.py                            # Q=1000, shared IVF centroids (p50 QPS)
+    python benchmark_sift1m.py --queries 10000            # Q=10000 batch sweep
+    python benchmark_sift1m.py --no-encode-residual       # compare against FAISS encodeResidual=False
 
 Compares:
-  1. LocVec IVF-SQ8 (affine uint8 __dp4a)  -- zero rerank, zero hidden VRAM
-  2. FAISS GPU IVF-SQ8                     -- exact same algorithm & memory
+  1. LocVec IVF-SQ8 (affine uint8 __dp4a)  -- zero rerank
+  2. FAISS GPU IVF-SQ8                     -- EXACT same IVF centroids & inverted lists
   3. FAISS GPU IVF-PQ8 (M=32)              -- reference PQ8 (1/4 code size, lower recall ceiling)
 """
 import argparse
@@ -32,11 +34,23 @@ def load_locvec():
         ext = ".dylib"
     else:
         ext = ".so"
-    lib_path = os.path.abspath(os.path.join("src", "locvec", f"liblocalvec{ext}"))
-    if not os.path.exists(lib_path):
-        raise FileNotFoundError(
-            f"Compiled library not found at {lib_path}. Build it first (see README.md)."
-        )
+    local_path = os.path.abspath(os.path.join("src", "locvec", f"liblocalvec{ext}"))
+    if os.path.exists(local_path):
+        lib_path = local_path
+    else:
+        try:
+            import locvec
+            pkg_path = os.path.join(os.path.dirname(locvec.__file__), f"liblocalvec{ext}")
+            if not os.path.exists(pkg_path):
+                raise FileNotFoundError(
+                    f"CUDA library not found at {local_path} or {pkg_path}. "
+                    "Install on a CUDA machine or build from source (see README.md)."
+                )
+            lib_path = pkg_path
+        except ImportError as exc:
+            raise FileNotFoundError(
+                f"Compiled library not found at {local_path} and locvec is not installed."
+            ) from exc
     lib = ctypes.CDLL(lib_path)
     f32p = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
     i32p = np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS")
@@ -69,7 +83,10 @@ def ensure_sift1m(download=False):
     urllib.request.urlretrieve(SIFT_URL, tgz_path)
     print("Extracting sift.tar.gz ...")
     with tarfile.open(tgz_path, "r:gz") as tf:
-        tf.extractall(target_root)
+        if sys.version_info >= (3, 12):
+            tf.extractall(target_root, filter="data")
+        else:
+            tf.extractall(target_root)
     os.remove(tgz_path)
     print("SIFT1M ready.\n")
 
@@ -93,17 +110,16 @@ def recall_at_k(pred, gt, k=10):
     return hits / (gt.shape[0] * k)
 
 
-def time_fn(fn, n_queries, warmup=3, repeats=5):
+def time_fn(fn, n_queries, warmup=5, repeats=15):
     for _ in range(warmup):
         fn()
-    best = 1e30
+    samples = []
     for _ in range(repeats):
         t0 = time.perf_counter()
         res = fn()
-        dt = (time.perf_counter() - t0) * 1000.0
-        if dt < best:
-            best = dt
-    return best / n_queries, res
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    median_ms = float(np.median(samples))
+    return median_ms / n_queries, res
 
 
 def main():
@@ -111,7 +127,13 @@ def main():
     parser.add_argument("--download", action="store_true", help="Download SIFT1M if missing (~168 MB)")
     parser.add_argument("--queries", type=int, default=1000, help="Number of query vectors (default: 1000)")
     parser.add_argument("--nlist", type=int, default=1024, help="Number of IVF clusters (default: 1024)")
+    parser.add_argument(
+        "--no-encode-residual",
+        action="store_true",
+        help="Disable FAISS SQ8 residual encoding (default: True, matching FAISS default)",
+    )
     args = parser.parse_args()
+    enc_res = not args.no_encode_residual
 
     ensure_sift1m(download=args.download)
     lib = load_locvec()
@@ -143,7 +165,10 @@ def main():
     offsets[1:] = np.cumsum(counts[:-1])
     db_ivf = np.ascontiguousarray(db[order], dtype=np.float32)
     id_map = np.ascontiguousarray(order, dtype=np.int32)
-    print(f"Shared IVF trained & built in {(time.perf_counter() - t0) * 1000:.0f} ms\n")
+    _, probe_ids = km.index.search(qs[: min(nq, 1000)], max(nprobes))
+    avg_scanned = counts[probe_ids].sum(axis=1).mean()
+    print(f"Shared IVF trained & built in {(time.perf_counter() - t0) * 1000:.0f} ms")
+    print(f"Avg vectors scanned @nprobe={max(nprobes)}: {avg_scanned:,.0f} ({avg_scanned / n:.2%} of DB)\n")
 
     # 1. LocVec IVF-SQ8 (affine uint8 __dp4a)
     assert lib.init_ivfsq8_memory(db_ivf, centroids, offsets, counts, id_map, n, nlist, dims) == 0
@@ -161,20 +186,29 @@ def main():
         lv_results.append((npv, recall_at_k(out_i, gt, top_k), 1000.0 / mb, m1))
     lib.cleanup_engine()
 
-    # 2. FAISS IVF-SQ8 & 3. FAISS IVF-PQ8 (GPU if available, else CPU)
+    # 2. FAISS IVF-SQ8 (EXACT SAME centroids & lists) & 3. FAISS IVF-PQ8 (GPU if available, else CPU)
     fsq_idx_mb = (n * (dims + 8) + nlist * dims * 4) / (1024.0 * 1024.0)
     fpq_idx_mb = (n * (32 + 8) + nlist * dims * 4) / (1024.0 * 1024.0)
     fsq_results, fpq_results = [], []
 
+    q_cpu_sq = faiss.IndexFlatL2(dims)
+    q_cpu_sq.add(centroids)
+    f_sq_cpu = faiss.IndexIVFScalarQuantizer(
+        q_cpu_sq, dims, nlist, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_L2, enc_res
+    )
+    f_sq_cpu.is_trained = True
+    if enc_res:
+        _, tr_assign = km.index.search(db[:100_000], 1)
+        f_sq_cpu.sq.train(db[:100_000] - centroids[tr_assign.reshape(-1)])
+    else:
+        f_sq_cpu.sq.train(db[:100_000])
+    f_sq_cpu.add(db)
+
     if has_faiss_gpu:
         res = faiss.StandardGpuResources()
         res.setTempMemory(256 * 1024 * 1024)
-        cfg_sq = faiss.GpuIndexIVFScalarQuantizerConfig()
-        fg_sq = faiss.GpuIndexIVFScalarQuantizer(
-            res, dims, nlist, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_L2, True, cfg_sq
-        )
-        fg_sq.train(db[:100_000])
-        fg_sq.add(db)
+        fg_sq = faiss.index_cpu_to_gpu(res, 0, f_sq_cpu)
+        del f_sq_cpu
         for npv in nprobes:
             fg_sq.nprobe = npv
             mb, (_, idx) = time_fn(lambda: fg_sq.search(qs, top_k), nq)
@@ -193,16 +227,12 @@ def main():
             m1, _ = time_fn(lambda: fg_pq.search(q1, top_k), 1, warmup=5, repeats=15)
             fpq_results.append((npv, recall_at_k(idx, gt, top_k), 1000.0 / mb, m1))
         del fg_pq, res
-        label_sq, label_pq = "FAISS GPU SQ8", "FAISS GPU PQ8"
+        label_sq, label_pq = f"FAISS GPU SQ8 ({'res' if enc_res else 'raw'})", "FAISS GPU PQ8"
     else:
-        q_cpu = faiss.IndexFlatL2(dims)
-        f_sq = faiss.IndexIVFScalarQuantizer(q_cpu, dims, nlist, faiss.ScalarQuantizer.QT_8bit)
-        f_sq.train(db[:100_000])
-        f_sq.add(db)
         for npv in nprobes:
-            f_sq.nprobe = npv
-            mb, (_, idx) = time_fn(lambda: f_sq.search(qs, top_k), nq, warmup=1, repeats=2)
-            m1, _ = time_fn(lambda: f_sq.search(q1, top_k), 1, warmup=2, repeats=5)
+            f_sq_cpu.nprobe = npv
+            mb, (_, idx) = time_fn(lambda: f_sq_cpu.search(qs, top_k), nq, warmup=1, repeats=2)
+            m1, _ = time_fn(lambda: f_sq_cpu.search(q1, top_k), 1, warmup=2, repeats=5)
             fsq_results.append((npv, recall_at_k(idx, gt, top_k), 1000.0 / mb, m1))
 
         q_cpu2 = faiss.IndexFlatL2(dims)
@@ -214,12 +244,12 @@ def main():
             mb, (_, idx) = time_fn(lambda: f_pq.search(qs, top_k), nq, warmup=1, repeats=2)
             m1, _ = time_fn(lambda: f_pq.search(q1, top_k), 1, warmup=2, repeats=5)
             fpq_results.append((npv, recall_at_k(idx, gt, top_k), 1000.0 / mb, m1))
-        label_sq, label_pq = "FAISS CPU SQ8", "FAISS CPU PQ8"
+        label_sq, label_pq = f"FAISS CPU SQ8 ({'res' if enc_res else 'raw'})", "FAISS CPU PQ8"
 
     print("=" * 76)
-    print(f"REAL SIFT1M (N={n:,} x {dims}D, Q={nq}) -- ISO-RECALL SWEEP")
+    print(f"REAL SIFT1M (N={n:,} x {dims}D, Q={nq}) -- SHARED-CLUSTER p50 SWEEP")
     print("=" * 76)
-    print("True Index + Scratch VRAM:")
+    print("Estimated Index + Scratch VRAM (use torch.cuda.mem_get_info for exact delta):")
     print(f"  LocVec IVF-SQ8 (uint8): {lv_vram_mb:.1f} MB total (incl. batch scratch)")
     print(f"  {label_sq:<22} {fsq_idx_mb:.1f} MB index" + (" (+256 MB temp pool)" if has_faiss_gpu else ""))
     print(f"  {label_pq:<22} {fpq_idx_mb:.1f} MB index" + (" (+256 MB temp pool)" if has_faiss_gpu else ""))

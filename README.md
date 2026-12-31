@@ -24,10 +24,11 @@ That's easy for 1,000 documents, slow for 1,000,000 documents on a CPU, and cruc
 
 **LocVec** is designed for a focused, practical goal: **running fast, high-accuracy semantic search directly on a consumer or laptop NVIDIA GPU inside a single Python library.**
 
+- **Easy install, zero CUDA setup:** Install with `pip install locvec` — prebuilt Linux and Windows wheels ship with CUDA kernels (`sm_75`/`sm_80`/`sm_86`/`sm_89` + PTX) and an automatic CPU fallback for macOS or systems without an NVIDIA GPU.
 - **Self-contained:** Raw text chunks live in a single local **SQLite** file right beside the index — no Docker containers, no external vector DB server.
-- **Built for local GPUs:** Custom CUDA kernels tailored for modern NVIDIA GPUs using hardware INT8 dot-product instructions (`__dp4a`), coalesced memory reads, and batched cuBLAS operations.
-- **High accuracy with small memory:** Compresses vectors 4× into 8-bit unsigned integers (`uint8`) and achieves **up to 98.1% Recall@10** on real 1M-vector data **without** needing a separate full-precision reranking copy in VRAM.
-- **Fast on real workloads:** On **real SIFT1M (1,000,000 × 128D vectors)** on a laptop **RTX 3050 (4 GB VRAM)**, LocVec's default **`IVF-SQ8`** engine beats **`FAISS GPU 1.9.0 IVF-SQ8`** (both on CUDA 12.6) on **Recall@10, batch throughput (1.04×–1.13×), and single-query latency (1.05×–1.63×)** across every tested setting.
+- **Built for local GPUs:** Custom CUDA kernels using hardware INT8 dot-product instructions (`__dp4a`), coalesced memory reads, and batched cuBLAS operations.
+- **Fast and accurate at small memory:** Compresses vectors 4× into 8-bit unsigned integers (`uint8`) and reaches **~98% Recall@10** on real 1M-vector data **without** a separate full-precision reranking copy in VRAM.
+- **Competitive with Meta's latest `FAISS GPU 1.14.1`:** On **real SIFT1M (1,000,000 × 128D)** on a Google Colab **Tesla T4** with identical shared IVF clusters, `LocVec 1.1.0` runs **+5% to +22% faster** than `FAISS GPU 1.14.1` at `Q=10,000` (within `0.1%–0.4%` Recall@10) and uses **less than half the VRAM** at normal batch sizes (`197.1 MB` vs `415.2 MB`). On a laptop **RTX 3050 (4 GB VRAM)**, it beats `FAISS GPU 1.9.0` across all 15 tested metrics.
 
 ---
 
@@ -83,18 +84,39 @@ Retrieved context chunks
 
 ## Benchmarks
 
-### Real SIFT1M — Head-to-Head vs `FAISS GPU`
+### 1. Real SIFT1M — Shared-Cluster Head-to-Head vs `FAISS GPU 1.14.1` (Colab Tesla T4)
 
-Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `1,000` real queries, `nlist = 1024`, `top_k = 10`) on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM)** — **both `LocVec` and `FAISS GPU 1.9.0` running on CUDA 12.6**.
+Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `nlist = 1024`, `top_k = 10`) on a **Google Colab Tesla T4 (15 GB VRAM)** comparing **`locvec 1.1.0`** (from PyPI) against **`FAISS GPU 1.14.1`** (`faiss-gpu-cu12`).
 
-- **Recall@10** — fraction of the true 10 closest neighbors found *(higher is better)*.
-- **QPS** — queries per second in a batch of 1,000 *(higher is better)*.
-- **1-Q (ms)** — single-query latency *(lower is better)*.
+To ensure a strictly apples-to-apples test, **both engines search the exact same 1,024 IVF centroids and inverted lists** (scanning an average of `68,449` vectors/query at `nprobe=64`, verified `0` duplicate IDs and `0` out-of-bounds IDs). Throughput is reported from **median (`p50`)** latency across 20 runs after 5 warmups.
 
-**Total VRAM Used:**
-- `LocVec IVF-SQ8 (uint8)`: **137.8 MB index** / **176.5 MB total** (including batch scratch)
-- `FAISS GPU 1.9.0 IVF-SQ8`: **130.2 MB index** (+ 256 MB temp pool)
-- `FAISS GPU 1.9.0 IVF-PQ8 (M=32)`: **38.6 MB index** (+ 256 MB temp pool)
+**Measured GPU Memory (`torch.cuda.mem_get_info` delta):**
+- `LocVec IVF-SQ8 (uint8)`: **197.1 MB total** (index + `max_batch=512` scratch) *(see caveat below for `Q=10,000`)*
+- `FAISS GPU 1.14.1 IVF-SQ8`: **415.2 MB total** (~159.2 MB index + 256 MB temp pool)
+
+| Batch (`Q`) | `nprobe` | `LocVec 1.1.0 SQ8` (`p50` QPS · R@10) | `FAISS 1.14.1` `encRes=True` (`p50` QPS · R@10) | `FAISS 1.14.1` `encRes=False` (`p50` QPS · R@10) | Speedup vs FAISS (`encRes=T` · `F`) |
+|---:|---:|---:|---:|---:|---:|
+| **1,000** | 4 | **166,795** · 68.02% | 140,503 · 68.12% | 119,131 · 68.08% | **+18.7%** · **+40.0%** |
+| **1,000** | 16 | **44,417** · 91.42% | 41,550 · 91.57% | 44,416 · 91.61% | **+6.9%** · Tie |
+| **1,000** | 64 | **12,013** · 98.08% | 10,670 · 98.14% | 11,236 · 98.33% | **+12.6%** · **+6.9%** |
+| **10,000** | 4 | **169,164** · 68.52% | 150,579 · 68.61% | 161,455 · 68.64% | **+12.3%** · **+4.8%** |
+| **10,000** | 16 | **44,843** · 91.66% | 39,463 · 91.83% | 41,287 · 91.94% | **+13.6%** · **+8.6%** |
+| **10,000** | 64 | **11,496** · 97.99% | 9,506 · 98.19% | 9,451 · 98.38% | **+20.9%** · **+21.6%** |
+
+*(Max relative L2 distance error vs exact FP32 on 10 sample queries × top-10 at `nprobe=64`: `1.856%`.)*
+
+#### Reading These Results Honestly
+- **Same-cluster batch speed:** When forced onto identical IVF lists, `LocVec 1.1.0` beats `FAISS GPU 1.14.1` by **+4.8% to +21.6%** across every tested `Q=10,000` setting (with tight `p50` ≈ `p95`), and **+6.9% to +40.0%** at `Q=1,000` (tied on `p50` at `nprobe=16, encRes=False`; faster on `min` at `20.05 ms` vs `21.69 ms`).
+- **Same-cluster recall:** FAISS's per-dimension `QT_8bit` quantizer is slightly sharper on identical clusters (**+0.06% to +0.39% Recall@10** vs LocVec's per-vector `uint8`).
+- **Single-query (`1-Q`) & `PQ8` note (T4, separate clusterings):** In a separate `Q=1,000` sweep where FAISS trained its own clusters, `FAISS 1.14.1 SQ8` had lower single-query latency (`0.21–0.36 ms` vs LocVec's `0.26–0.64 ms`). `FAISS GPU PQ8 (M=32)` is faster below `~65%` recall and uses smaller codes (`38.6 MB`), but plateaus at `71.4%` Recall@10 — above `~68%` recall, `LocVec IVF-SQ8` is both faster and substantially more accurate.
+- **Large-batch VRAM caveat:** At `max_batch=512`, LocVec uses **197.1 MB** real VRAM (less than half of FAISS's **415.2 MB** with its default `256 MB` temp pool). However, at `Q=10,000`, LocVec's scratch allocator currently reserves worst-case `128 × 64` candidate buffers (~`713 MB` scratch on top of the index), even when `top_k=10` and `nprobe < 128`. Sizing scratch dynamically is planned for a follow-up release.
+- **Scope note:** Benchmarked on `SIFT1M` (`128D`). GPU graph-based indexes (such as NVIDIA cuVS/CAGRA) remain faster than IVF-SQ8 at high recall on datacenter GPUs.
+
+---
+
+### 2. Laptop GPU Check — `LocVec` vs `FAISS GPU 1.9.0` (RTX 3050 4 GB)
+
+Evaluated on an **NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM)** — both running on **CUDA 12.6** (`N=1,000,000`, `D=128`, `Q=1,000`, `nlist=1024`, `top_k=10`, best-of-5 timing):
 
 | `nprobe` | `LocVec IVF-SQ8` (R@10 · QPS · 1-Q) | `FAISS GPU 1.9.0 SQ8` (R@10 · QPS · 1-Q) | Speedup (QPS · 1-Q) | `FAISS GPU 1.9.0 PQ8` (R@10 · QPS · 1-Q) |
 |---:|---:|---:|---:|---:|
@@ -104,17 +126,22 @@ Evaluated on the standard **SIFT1M** dataset (`1,000,000` real 128D vectors, `1,
 | **32** | **96.4%** · **20,366** · **0.56 ms** | 96.1% · 18,710 · 0.70 ms | **1.09×** · **1.25×** | 70.8% · 55,922 · 0.35 ms |
 | **64** | **98.1%** · **10,372** · **0.55 ms** | 98.0% · 9,983 · 0.58 ms | **1.04×** · **1.05×** | 71.4% · 28,428 · 0.41 ms |
 
-#### Reading These Results Honestly
-- **Apples-to-apples (`LocVec IVF-SQ8` vs `FAISS GPU 1.9.0 IVF-SQ8`):** LocVec wins **15 out of 15 metrics** — higher Recall@10 (`+0.1%` to `+0.8%`), faster batch QPS (**1.04×–1.13×**), and lower single-query latency (**1.05×–1.63×**) at every tested `nprobe`.
-- **vs `FAISS GPU 1.9.0 IVF-PQ8 (M=32)`:** Because PQ8 reads 4× fewer bytes per vector, it is ~2.5× faster below ~71% recall. However, PQ8 hits an accuracy ceiling at **71.4%**, while `LocVec IVF-SQ8` scales cleanly up to **98.1% Recall@10**.
-- **Environment note:** Tested on `faiss-gpu 1.9.0` (CUDA 12.6, the latest Windows `conda-forge` build compatible with driver `566.07` / CUDA `12.7`). Newer Linux `faiss-gpu` releases or GPU graph-based engines (such as NVIDIA cuVS/CAGRA) offer stronger performance at high recall on datacenter GPUs.
-
 ---
 
-## Step-by-Step Setup & Build
+## Installation
 
-### Prerequisites
-- **NVIDIA GPU** (Turing, Ampere, Ada, or Hopper; tested on RTX 3050 Laptop `sm_86`)
+### Option 1: `pip install` (Recommended — No `nvcc` Required)
+```bash
+pip install locvec
+```
+Prebuilt wheels include:
+- **Linux (`x86_64`) & Windows (`x64`):** CUDA kernels (`sm_75`, `sm_80`, `sm_86`, `sm_89` + PTX fallback) **plus** automatic CPU fallback if no NVIDIA GPU/driver is present.
+- **macOS (`arm64` / `x86_64`):** Automatic CPU fallback.
+
+### Option 2: Build from Source
+
+#### Prerequisites
+- **NVIDIA GPU** (Turing, Ampere, Ada, or Hopper; tested on Tesla T4 `sm_75` and RTX 3050 Laptop `sm_86`)
 - **CUDA Toolkit** (tested with CUDA 12.6)
 - **C/C++ Compiler:**
   - Windows: Visual Studio 2022 Community (with the C++ Desktop workload)
@@ -166,9 +193,6 @@ cmake --build build --config Release
 ## Quick Start (30-Second Test)
 
 ```python
-import sys
-sys.path.insert(0, "src")
-
 from locvec import LocalVec
 
 texts = [
@@ -225,15 +249,16 @@ On a 4 GB laptop GPU, call `db.offload_encoder()` after `build_full_index(...)` 
 
 ## Reproducing the Benchmarks
 
-### 1. Real SIFT1M Iso-Recall Benchmark
-Downloads SIFT1M (~168 MB into gitignored `data/sift/`) and benchmarks `LocVec IVF-SQ8` against `FAISS GPU` (falling back automatically to `FAISS CPU` if `faiss-gpu` is not installed):
+### 1. Real SIFT1M Shared-Cluster Benchmark
+Downloads SIFT1M (~168 MB into gitignored `data/sift/`) and benchmarks `LocVec IVF-SQ8` against `FAISS GPU` on the **exact same IVF centroids and inverted lists** (falling back automatically to `FAISS CPU` if `faiss-gpu` is not installed). Works with both `pip install locvec` and source builds:
 
 ```bash
 python benchmark_sift1m.py --download
 ```
-After the first download:
+After the first download (or test larger batches / `encodeResidual=False`):
 ```bash
-python benchmark_sift1m.py
+python benchmark_sift1m.py --queries 10000
+python benchmark_sift1m.py --queries 10000 --no-encode-residual
 ```
 
 ### 2. Multi-Scale Synthetic Suite (50K / 100K / 250K, 384D)
