@@ -585,13 +585,14 @@ __global__ void ivfsq8_scan_kernel(
     tk.init();
 
     int iter = 0;
-    if (dims == 128) {
-        // Fast path for 128D: 4 sub-warps of 8 lanes per warp, 128B-aligned uint4 loads!
-        // Each sub-warp issues a full 128B cache-line load (4x ILP, 3 shuffles vs 5).
+    if ((dims & 15) == 0) {
+        // Generalized fast path for any dims divisible by 16 (128D, 384D, 768D, 1024D, ...):
+        // 4 sub-warps of 8 lanes per warp, 128B-coalesced uint4 loads (4x ILP, 3 shuffles vs 5).
         int swid = lane >> 3;       // 0..3
         int slane = lane & 7;       // 0..7
         int vecs_per_iter = num_warps << 2;
-        uint4 q4 = reinterpret_cast<const uint4*>(s_q_u32)[slane];
+        int num_u4 = dims >> 4;
+        const uint4* q_u4 = reinterpret_cast<const uint4*>(s_q_u32);
 
         for (int base_v = wid << 2; base_v < count; base_v += vecs_per_iter, ++iter) {
             int local_v = base_v + swid;
@@ -599,11 +600,15 @@ __global__ void ivfsq8_scan_kernel(
             int vec_idx = start + local_v;
             unsigned int udot = 0u;
             if (valid) {
-                uint4 v4 = reinterpret_cast<const uint4*>(codes + (size_t)vec_idx * 128)[slane];
-                udot = __dp4a(v4.x, q4.x, udot);
-                udot = __dp4a(v4.y, q4.y, udot);
-                udot = __dp4a(v4.z, q4.z, udot);
-                udot = __dp4a(v4.w, q4.w, udot);
+                const uint4* v_u4 = reinterpret_cast<const uint4*>(codes + (size_t)vec_idx * dims);
+                for (int i = slane; i < num_u4; i += 8) {
+                    uint4 v4 = v_u4[i];
+                    uint4 q4 = q_u4[i];
+                    udot = __dp4a(v4.x, q4.x, udot);
+                    udot = __dp4a(v4.y, q4.y, udot);
+                    udot = __dp4a(v4.z, q4.z, udot);
+                    udot = __dp4a(v4.w, q4.w, udot);
+                }
             }
             udot += __shfl_down_sync(0xFFFFFFFF, udot, 4);
             udot += __shfl_down_sync(0xFFFFFFFF, udot, 2);
