@@ -10,22 +10,45 @@ jobs:
     name: Build wheels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
+
       - name: Setup MSVC
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
-      - name: Install CUDA Toolkit
-        if: matrix.os != 'macos-latest'
+
+      - name: Install CUDA Toolkit (Windows host)
+        if: matrix.os == 'windows-latest'
         uses: Jimver/cuda-toolkit@v0.2.18
-        id: cuda-toolkit
+        with:
+          cuda: '12.6.3'
+
       - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4.1
+        uses: pypa/cibuildwheel@v2.22.0
         env:
           CIBW_SKIP: "pp* *musllinux* *i686* *win32*"
+          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          # Install minimal CUDA 12.6 toolkit inside manylinux Docker container so nvcc is visible
+          CIBW_BEFORE_ALL_LINUX: >
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo &&
+            dnf install -y --setopt=install_weak_deps=False cuda-nvcc-12-6 cuda-cudart-devel-12-6 libcublas-devel-12-6
+          CIBW_ENVIRONMENT_LINUX: >-
+            PATH="/usr/local/cuda-12.6/bin:$PATH"
+            LOCVEC_REQUIRE_CUDA="1"
+          CIBW_ENVIRONMENT_WINDOWS: >-
+            LOCVEC_REQUIRE_CUDA="1"
+          CIBW_ENVIRONMENT_MACOS: >-
+            LOCVEC_CPU_ONLY="1"
+          # Reuse PyTorch's bundled libcublas/libcudart at runtime so wheels stay ~1-2 MB
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
+            auditwheel repair --exclude libcublas.so.12 --exclude libcublasLt.so.12 --exclude libcuda.so.1 -w {dest_dir} {wheel}
+          # Skip bundling MSVC/CUDA runtime DLLs outside PyTorch's lib dir
+          CIBW_BEFORE_BUILD_WINDOWS: "echo Building Windows wheel (CUDA + CPU fallback)"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -34,12 +57,12 @@ jobs:
 
   publish_to_pypi:
     name: Publish to PyPI
-    needs: [build_wheels] 
+    needs: [build_wheels]
     runs-on: ubuntu-latest
-    environment: release    
+    environment: release
     permissions:
-      id-token: write 
-    
+      id-token: write
+
     steps:
       - name: Download all built wheels
         uses: actions/download-artifact@v4

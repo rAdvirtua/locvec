@@ -32,11 +32,8 @@ class LocalVec:
             ext = ".dylib"
         else:
             ext = ".so"
-        self.lib_path = os.path.join(base_path, f"liblocalvec{ext}")
-
-        if not os.path.exists(self.lib_path):
-            raise FileNotFoundError(f"LocVec Core not found at {self.lib_path}")
-        self.lib = ctypes.CDLL(self.lib_path)
+        self.is_cuda_backend = False
+        self.lib = self._load_native_library(base_path, ext)
 
         # Setup function signatures
         self.lib.init_engine.argtypes = [ctypes.c_int, ctypes.c_char_p]
@@ -102,8 +99,73 @@ class LocalVec:
         if os.path.exists(f"{self.db_prefix}_ivf_database.bin"):
             self._init_active_backend()
 
+    def _preload_torch_cuda_libs(self):
+        """Make PyTorch's bundled CUDA/cuBLAS runtime visible so users don't need a system CUDA install."""
+        try:
+            torch_dir = os.path.dirname(torch.__file__)
+            search_dirs = [os.path.join(torch_dir, "lib")]
+            site_dir = os.path.dirname(torch_dir)
+            for sub in ("cublas", "cuda_runtime"):
+                candidate = os.path.join(site_dir, "nvidia", sub, "lib")
+                if os.path.isdir(candidate):
+                    search_dirs.append(candidate)
+            if sys.platform == "win32":
+                for d in search_dirs:
+                    if os.path.isdir(d) and hasattr(os, "add_dll_directory"):
+                        os.add_dll_directory(d)
+            elif sys.platform.startswith("linux"):
+                for lib_name in ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12"):
+                    for d in search_dirs:
+                        p = os.path.join(d, lib_name)
+                        if os.path.isfile(p):
+                            try:
+                                ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
+                                break
+                            except OSError:
+                                pass
+        except Exception:
+            pass
+
+    def _load_native_library(self, base_path, ext):
+        """Load CUDA library when an NVIDIA GPU is available, otherwise fall back cleanly to CPU."""
+        cuda_path = os.path.join(base_path, f"liblocalvec{ext}")
+        cpu_path = os.path.join(base_path, f"liblocalvec_cpu{ext}")
+
+        want_cuda = (
+            self.requested_mode != "cpu"
+            and sys.platform != "darwin"
+            and torch.cuda.is_available()
+            and os.path.exists(cuda_path)
+        )
+        if want_cuda:
+            self._preload_torch_cuda_libs()
+            try:
+                lib = ctypes.CDLL(cuda_path)
+                self.lib_path = cuda_path
+                self.is_cuda_backend = True
+                return lib
+            except OSError as e:
+                print(f"[LocVec] Could not load CUDA core ({e}); falling back to CPU engine.")
+
+        if os.path.exists(cpu_path):
+            self.lib_path = cpu_path
+            self.is_cuda_backend = False
+            return ctypes.CDLL(cpu_path)
+        if os.path.exists(cuda_path):
+            # Fallback if only single lib exists (e.g. local dev build)
+            self.lib_path = cuda_path
+            self.is_cuda_backend = False
+            return ctypes.CDLL(cuda_path)
+        raise FileNotFoundError(f"LocVec native core not found in {base_path}")
+
     def _init_active_backend(self):
-        """Initialize the requested (or best available) GPU backend."""
+        """Initialize the requested (or best available) backend (GPU or CPU fallback)."""
+        if not self.is_cuda_backend:
+            if self.lib.init_engine(self.dims, self.c_prefix) == 0:
+                self.active_mode = "cpu"
+                return True
+            return False
+
         m = self.requested_mode
         if m in ("auto", "ivfsq8") and hasattr(self.lib, "init_ivfsq8_engine"):
             if self.lib.init_ivfsq8_engine(self.dims, self.c_prefix) == 0:
@@ -111,13 +173,13 @@ class LocalVec:
                 return True
             if m == "ivfsq8":
                 return False
-        if m in ("auto", "exact") and hasattr(self.lib, "init_exact_engine") and m == "exact":
+        if m == "exact" and hasattr(self.lib, "init_exact_engine"):
             if self.lib.init_exact_engine(self.dims, self.c_prefix) == 0:
                 self.active_mode = "exact"
                 return True
             return False
         if self.lib.init_engine(self.dims, self.c_prefix) == 0:
-            self.active_mode = "ivfpq" if os.path.exists(f"{self.db_prefix}_pq_codes.bin") else "fallback"
+            self.active_mode = "ivfpq" if os.path.exists(f"{self.db_prefix}_pq_codes.bin") else "cpu"
             return True
         return False
 

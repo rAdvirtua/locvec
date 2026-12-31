@@ -233,8 +233,93 @@ LOCVEC_API int train_index(int k, int dims, const char* db_prefix, int max_iter)
 #ifdef USE_CUDA
     return train_index_kernel(k, dims, db_prefix, max_iter);
 #else
-    printf("[LocVec] Error: Index training requires a CUDA-enabled GPU.\n");
-    return -99;
+    /* Pure C CPU k-means fallback (works on macOS / Apple Silicon / AMD / CPU-only) */
+    char filename[512];
+    sprintf(filename, "%s_offline_embeddings.bin", db_prefix);
+    FILE* f = fopen(filename, "rb");
+    if (!f) return -2;
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    rewind(f);
+    int n_vectors = (int)(file_size / ((long)dims * (long)sizeof(float)));
+    if (n_vectors <= 0) { fclose(f); return -3; }
+    if (k > n_vectors) k = n_vectors;
+
+    float* data = (float*)malloc((size_t)n_vectors * dims * sizeof(float));
+    float* centroids = (float*)malloc((size_t)k * dims * sizeof(float));
+    float* sums = (float*)malloc((size_t)k * dims * sizeof(float));
+    int* counts = (int*)malloc((size_t)k * sizeof(int));
+    int* labels = (int*)malloc((size_t)n_vectors * sizeof(int));
+    if (!data || !centroids || !sums || !counts || !labels) {
+        free(data); free(centroids); free(sums); free(counts); free(labels);
+        fclose(f); return -4;
+    }
+    fread(data, sizeof(float), (size_t)n_vectors * dims, f);
+    fclose(f);
+
+    int stride = (n_vectors >= k) ? (n_vectors / k) : 1;
+    for (int c = 0; c < k; ++c) {
+        int src = (c * stride) % n_vectors;
+        memcpy(&centroids[(size_t)c * dims], &data[(size_t)src * dims], (size_t)dims * sizeof(float));
+    }
+    if (max_iter <= 0) max_iter = 25;
+
+    for (int iter = 0; iter < max_iter; ++iter) {
+        memset(sums, 0, (size_t)k * dims * sizeof(float));
+        memset(counts, 0, (size_t)k * sizeof(int));
+        int changed = 0;
+        for (int i = 0; i < n_vectors; ++i) {
+            const float* vec = data + (size_t)i * dims;
+            float best_d = 1e30f;
+            int best_c = 0;
+            for (int c = 0; c < k; ++c) {
+                const float* cent = centroids + (size_t)c * dims;
+                float dist = 0.0f;
+                for (int d = 0; d < dims; ++d) {
+                    float diff = vec[d] - cent[d];
+                    dist += diff * diff;
+                }
+                if (dist < best_d) { best_d = dist; best_c = c; }
+            }
+            if (iter == 0 || labels[i] != best_c) changed = 1;
+            labels[i] = best_c;
+            counts[best_c]++;
+            float* s = sums + (size_t)best_c * dims;
+            for (int d = 0; d < dims; ++d) s[d] += vec[d];
+        }
+        float max_shift = 0.0f;
+        for (int c = 0; c < k; ++c) {
+            if (counts[c] <= 0) continue;
+            float inv = 1.0f / (float)counts[c];
+            float* cent = centroids + (size_t)c * dims;
+            float* s = sums + (size_t)c * dims;
+            float shift = 0.0f;
+            for (int d = 0; d < dims; ++d) {
+                float nv = s[d] * inv;
+                float diff = nv - cent[d];
+                shift += diff * diff;
+                cent[d] = nv;
+            }
+            if (shift > max_shift) max_shift = shift;
+        }
+        if (!changed || max_shift < 1e-4f) break;
+    }
+
+    sprintf(filename, "%s_ivf_centroids.bin", db_prefix);
+    FILE* oc = fopen(filename, "wb");
+    if (!oc) { free(data); free(centroids); free(sums); free(counts); free(labels); return -5; }
+    fwrite(centroids, sizeof(float), (size_t)k * dims, oc);
+    fclose(oc);
+
+    sprintf(filename, "%s_ivf_labels.bin", db_prefix);
+    FILE* ol = fopen(filename, "wb");
+    if (!ol) { free(data); free(centroids); free(sums); free(counts); free(labels); return -6; }
+    fwrite(labels, sizeof(int), (size_t)n_vectors, ol);
+    fclose(ol);
+
+    printf("[LocVec CPU] Trained k=%d on %d vectors (%d dims)\n", k, n_vectors, dims);
+    free(data); free(centroids); free(sums); free(counts); free(labels);
+    return 0;
 #endif
 }
 
@@ -295,70 +380,72 @@ LOCVEC_API int vector_search_multi(float* query, int dims, const char* db_prefix
     }
 #endif
 
-    // CPU fallback: single-probe search (original behavior)
+    // CPU fallback: real multi-probe top-k IVF search
     if (!global_centroids || !global_offsets || !global_database || !global_id_map) {
         log_write("CPU fallback: missing global data\n");
         return -404;
     }
+    if (nprobe <= 0) nprobe = 1;
+    if (nprobe > global_k) nprobe = global_k;
 
-    float min_dist = 1e30f;
-    int best_cluster = -1;
+    int* probe_ids = (int*)malloc((size_t)nprobe * sizeof(int));
+    float* probe_dists = (float*)malloc((size_t)nprobe * sizeof(float));
+    if (!probe_ids || !probe_dists) { free(probe_ids); free(probe_dists); return -406; }
+    for (int i = 0; i < nprobe; ++i) { probe_ids[i] = -1; probe_dists[i] = 1e30f; }
 
-    // CPU centroid search (nprobe=1)
     for (int k = 0; k < global_k; ++k) {
         if (global_offsets[k].count <= 0) continue;
         float dist = 0.0f;
+        const float* cent = global_centroids + (size_t)k * dims;
         for (int d = 0; d < dims; ++d) {
-            float diff = query[d] - global_centroids[k * dims + d];
+            float diff = query[d] - cent[d];
             dist += diff * diff;
         }
-        if (dist < min_dist) {
-            min_dist = dist;
-            best_cluster = k;
+        if (dist < probe_dists[nprobe - 1]) {
+            int pos = nprobe - 1;
+            while (pos > 0 && dist < probe_dists[pos - 1]) {
+                probe_dists[pos] = probe_dists[pos - 1];
+                probe_ids[pos] = probe_ids[pos - 1];
+                pos--;
+            }
+            probe_dists[pos] = dist;
+            probe_ids[pos] = k;
         }
     }
 
-    if (best_cluster == -1) return -1;
-    if (global_offsets[best_cluster].count <= 0) return -1;
+    for (int i = 0; i < top_k; ++i) { out_indices[i] = -1; out_dists[i] = 1e30f; }
 
-    int target_offset = global_offsets[best_cluster].start_offset;
-    int target_count = global_offsets[best_cluster].count;
+    for (int p = 0; p < nprobe; ++p) {
+        int c = probe_ids[p];
+        if (c < 0) continue;
+        int off = global_offsets[c].start_offset;
+        int cnt = global_offsets[c].count;
+        if (off < 0 || cnt <= 0 || (off + cnt) > total_vectors_indexed) continue;
 
-    if (target_offset < 0 || target_count <= 0 || (target_offset + target_count) > total_vectors_indexed) return -1;
-
-    float* cluster_data_ptr = global_database + ((size_t)target_offset * dims);
-    int result_idx = -1;
-
-    // CPU search within cluster
-    float cpu_min_dist = 1e30f;
-    for (int i = 0; i < target_count; i++) {
-        float dist = 0.0f;
-        float* vec_ptr = cluster_data_ptr + (i * dims);
-        for (int d = 0; d < dims; ++d) {
-            float diff = query[d] - vec_ptr[d];
-            dist += diff * diff;
-        }
-        if (dist < cpu_min_dist) {
-            cpu_min_dist = dist;
-            result_idx = i;
+        for (int i = 0; i < cnt; ++i) {
+            int ivf_idx = off + i;
+            const float* vec_ptr = global_database + (size_t)ivf_idx * dims;
+            float dist = 0.0f;
+            for (int d = 0; d < dims; ++d) {
+                float diff = query[d] - vec_ptr[d];
+                dist += diff * diff;
+            }
+            if (dist < out_dists[top_k - 1]) {
+                int pos = top_k - 1;
+                while (pos > 0 && dist < out_dists[pos - 1]) {
+                    out_dists[pos] = out_dists[pos - 1];
+                    out_indices[pos] = out_indices[pos - 1];
+                    pos--;
+                }
+                out_dists[pos] = dist;
+                out_indices[pos] = global_id_map[ivf_idx];
+            }
         }
     }
 
-    if (result_idx < 0 || result_idx >= target_count) return -1;
-
-    int ivf_idx = target_offset + result_idx;
-
-    // Return single result (for backward compatibility)
-    out_indices[0] = global_id_map[ivf_idx];
-    out_dists[0] = cpu_min_dist;
-
-    // Fill remaining with -1
-    for (int i = 1; i < top_k; ++i) {
-        out_indices[i] = -1;
-        out_dists[i] = 1e30f;
-    }
-
-    return 0;
+    free(probe_ids);
+    free(probe_dists);
+    return (out_indices[0] >= 0) ? 0 : -1;
 }
 
 // Explicitly initialize VRAM exact-search pool
@@ -393,7 +480,7 @@ LOCVEC_API int exact_search_batch_wrapper(const float* queries, int n_queries, i
 #endif
 }
 
-// Batched IVF-PQ search wrapper
+// Batched IVF-PQ search wrapper (with CPU multi-probe fallback)
 LOCVEC_API int vector_search_batch(const float* queries, int n_queries, int dims, int nprobe, int top_k, int* out_indices, float* out_dists) {
 #ifdef USE_CUDA
     if (is_ivfpq_pool_initialized()) {
@@ -401,7 +488,15 @@ LOCVEC_API int vector_search_batch(const float* queries, int n_queries, int dims
     }
     return -404;
 #else
-    return -99;
+    if (!queries || n_queries <= 0 || dims <= 0 || top_k <= 0 || !out_indices || !out_dists) return -405;
+    for (int q = 0; q < n_queries; ++q) {
+        int rc = vector_search_multi(
+            (float*)(queries + (size_t)q * dims), dims, NULL, nprobe, top_k,
+            out_indices + (size_t)q * top_k, out_dists + (size_t)q * top_k
+        );
+        if (rc != 0) return rc;
+    }
+    return 0;
 #endif
 }
 
